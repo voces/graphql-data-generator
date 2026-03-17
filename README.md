@@ -13,6 +13,7 @@ tests.
 - [Transforms](#transforms)
 - [Testing](#testing)
 - [Extra properties](#extra)
+- [Browser usage](#browser-usage)
 
 ### Key Concepts
 
@@ -341,3 +342,56 @@ const build = init<
 
 build.CreatePost({ internal: true }).internal; // true
 ```
+
+## Browser usage
+
+`graphql-data-generator` can be used in browser environments by providing a
+custom `loadDocument` option to `init`. The default file-system-based loader is
+skipped automatically when Node.js or Deno APIs are not detected.
+
+Since browsers don't have file system access, you provide operation documents
+directly — either as strings or pre-parsed `DocumentNode` objects:
+
+```ts
+import { init } from "graphql-data-generator";
+
+const schema = `
+  type Query {
+    getUser(id: ID): User
+  }
+  type User {
+    id: ID!
+    name: String!
+  }
+`;
+
+const operations = {
+  GetUser: `
+    query GetUser($id: ID) {
+      getUser(id: $id) {
+        id
+        name
+      }
+    }
+  `,
+};
+
+const build = init(
+  schema,
+  { GetUser: "GetUser" },
+  {},
+  {},
+  { User: ["id", "name"] },
+  [],
+  { ID: (t) => `${t}-id`, String: (t) => `${t}-string` },
+  { loadDocument: (key) => operations[key] },
+)(() => ({}));
+
+build.User(); // { __typename: "User", id: "User-id", name: "User-string" }
+build.GetUser(); // { request: { query: ..., variables: ... }, result: { data: { getUser: ... } } }
+```
+
+The `loadDocument` function receives the path string from the generated types
+file and should return either a GraphQL string or a `DocumentNode`. This allows
+you to load operations from any source — bundled strings, a network request, or
+an in-memory map.

@@ -1,3 +1,5 @@
+// Want this imported before apollo/client
+import "npm:graphql-tag";
 import { afterEach } from "jsr:@std/testing/bdd";
 
 // deno-lint-ignore no-explicit-any
@@ -25,27 +27,4 @@ if (!globalThis.jest.fn) {
       { mock },
     );
   }) as typeof jest["fn"];
-}
-
-const graphqlTagPaths = [
-  `${
-    Deno.env.get("HOME")
-  }/.cache/deno/npm/registry.npmjs.org/graphql-tag/2.12.6/package.json`,
-  `${
-    Deno.env.get("HOME")
-  }/Library/Caches/deno/npm/registry.npmjs.org/graphql-tag/2.12.6/package.json`,
-];
-
-for (const path of graphqlTagPaths) {
-  try {
-    const packageJson = JSON.parse(await Deno.readTextFile(path));
-
-    if (packageJson.main !== "./lib/index.js") {
-      packageJson.main = "./lib/index.js"; // Fix the main entry
-
-      await Deno.writeTextFile(path, JSON.stringify(packageJson, null, 2));
-
-      console.log("Patched graphql-tag package.json successfully.");
-    }
-  } catch { /** do nothing */ }
 }

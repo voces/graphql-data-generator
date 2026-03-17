@@ -1,5 +1,3 @@
-import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
 import {
   DefinitionNode,
   DocumentNode,
@@ -13,7 +11,6 @@ import {
   SelectionSetNode,
   TypeNode,
 } from "npm:graphql";
-import { gqlPluckFromCodeStringSync } from "npm:@graphql-tools/graphql-tag-pluck";
 
 import type {
   Build,
@@ -34,80 +31,16 @@ import {
   proxy as _proxy_unused,
   withGetDefaultPatch,
 } from "./proxy.ts";
-import { toObject } from "./util.ts";
-import { dirname, resolve } from "node:path";
+import { raise, toObject } from "./util.ts";
 
 type UnknownFunction = (...args: unknown[]) => unknown;
 
-globalThis.require ??= createRequire(Deno.cwd());
-const files: Record<string, string> = {};
-const loadFile = (path: string): string => {
-  if (files[path]) return files[path];
-  const raw = readFileSync(path, "utf-8");
-  const imports = Array.from(
-    raw.matchAll(/#import "(.*)"/gm),
-    ([, importPath]) =>
-      loadFile(
-        require.resolve(
-          importPath.startsWith(".")
-            ? resolve(Deno.cwd(), dirname(path), importPath)
-            : importPath,
-          { paths: [Deno.cwd()] },
-        ),
-      ),
-  );
-  if (!imports.length) return files[path] = raw;
+/** A GraphQL document can be provided as a string or a pre-parsed DocumentNode. */
+export type DocumentInput = string | DocumentNode;
 
-  return files[path] = [raw, ...imports].join("\n\n");
-};
-
-const getOperationContentMap: Record<
-  string,
-  DocumentNode | Record<string, DocumentNode>
-> = {};
-const getOperationContent = (
-  path: string,
-  operationName: string,
-): DocumentNode => {
-  const existing = getOperationContentMap[path];
-  if (existing) {
-    if (existing.kind === Kind.DOCUMENT) return existing as DocumentNode;
-    return (getOperationContentMap[path] as Record<string, DocumentNode>)[
-      operationName
-    ];
-  }
-
-  try {
-    // First try loading via require, depending on GQL loaders
-    const doc: unknown = require(
-      require.resolve(path, { paths: [Deno.cwd()] }),
-    );
-    if (
-      doc && typeof doc === "object" && "kind" in doc && doc.kind === "Document"
-    ) {
-      getOperationContentMap[path] = doc as DocumentNode;
-    }
-  } catch {
-    // Otherwise load it manually
-    const fileContent = loadFile(path);
-    try {
-      const sources = gqlPluckFromCodeStringSync(path, fileContent);
-      getOperationContentMap[path] = Object.fromEntries(sources.map((s) => {
-        const document = parse(s);
-        const firstOp = document.definitions.find((d) =>
-          d.kind === Kind.OPERATION_DEFINITION
-        );
-        if (!firstOp) throw new Error(`Could not find an operation in ${path}`);
-
-        return [firstOp.name?.value, document];
-      }));
-    } catch {
-      getOperationContentMap[path] = parse(fileContent);
-    }
-  }
-
-  return getOperationContent(path, operationName);
-};
+/** Converts a string or DocumentNode to a DocumentNode. */
+const ensureDocument = (input: DocumentInput): DocumentNode =>
+  typeof input === "string" ? parse(input) : input;
 
 // Helper: Unwraps non-null and list wrappers to get the named type.
 const getNamedType = (type: TypeNode): string =>
@@ -123,13 +56,15 @@ type Writeable<T> = { -readonly [P in keyof T]: T[P] };
 
 /**
  * Initialize the data builder.
- * @param schema The plain text of your schema.
+ * @param schema The schema as a string or pre-parsed DocumentNode.
  * @param queries List of queries exported from generated types.
  * @param mutations List of mutations exported from generated types.
  * @param subscriptions List of subscriptions exported from generated types.
  * @param types List of types exported from generated types.
  * @param inputs List of types exported from generated types.
  * @param scalars A mapping to generate scalar values. Function values will be invoked with their `__typename`.
+ * @param options.loadDocument Function to load operation documents. Defaults to the Node/Deno file loader.
+ * @param options.finalizeOperation Optional function to finalize operation mocks.
  */
 export const init = <
   Query extends Record<
@@ -148,7 +83,7 @@ export const init = <
   Inputs extends Record<string, Record<string, unknown>>,
   Extra = CovariantEmpty,
 >(
-  schema: string,
+  schema: DocumentInput,
   queries: { [operation in keyof Query]: string },
   mutations: { [operation in keyof Mutation]: string },
   subscriptions: { [operation in keyof Subscription]: string },
@@ -163,6 +98,8 @@ export const init = <
       | null;
   },
   options?: {
+    /** Load an operation document from a path. Returns string or DocumentNode. */
+    loadDocument?: (path: string) => DocumentInput;
     finalizeOperation?: <T extends OperationMock & Partial<Extra>>(
       operation: T,
     ) => T;
@@ -191,21 +128,29 @@ export const init = <
     >,
   ) => Transforms,
 ): Build<Query, Mutation, Subscription, Types, Inputs, Transforms, Extra> => {
-  const doc = parse(schema);
+  const doc = ensureDocument(schema);
+
+  // Memoize document loading so each path is only loaded once
+  const documentCache = new Map<string, DocumentNode>();
+  const loadDocument = (path: string): DocumentNode => {
+    const cached = documentCache.get(path);
+    if (cached) return cached;
+    const result = (options?.loadDocument ?? (() =>
+      raise(
+        "No loadDocument option provided. " +
+          "Use the default import from 'graphql-data-generator' for Node/Deno, " +
+          "or pass a custom loadDocument option for browser environments.",
+      )))(path);
+    const document = ensureDocument(result);
+    documentCache.set(path, document);
+    return document;
+  };
 
   // Collect all fragment definitions from operation files, deduplicating by name
   const fragmentDefinitionsMap = new Map<string, FragmentDefinitionNode>();
-  const collectFragments = (filePath: string, operationName?: string) => {
+  const collectFragments = (filePath: string) => {
     try {
-      // If we have an operation name, use it; otherwise try to parse the file directly
-      let document: DocumentNode;
-      if (operationName) {
-        document = getOperationContent(filePath, operationName);
-      } else {
-        // Parse the file directly to get all definitions including fragments
-        const fileContent = loadFile(filePath);
-        document = parse(fileContent);
-      }
+      const document = loadDocument(filePath);
 
       for (const def of document.definitions) {
         if (def.kind === Kind.FRAGMENT_DEFINITION) {
@@ -557,7 +502,7 @@ export const init = <
 
   const operationBuilder = (name: string, path: string) => {
     const builder = (...patches: OperationPatch[]) => {
-      const query = getOperationContent(path, name);
+      const query = loadDocument(path);
       if (transforms[name] && "default" in transforms[name]) {
         patches = [transforms[name].default as OperationPatch, ...patches];
       }

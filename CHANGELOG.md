@@ -1,3 +1,18 @@
+# 0.4.6
+
+- **[feat]** Added `graphql-data-generator/browser` entry point for browser
+  environments, without Node/Deno filesystem dependencies.
+- **[feat]** Added `loadDocument` option on `init` for providing operation
+  documents from any source (bundled strings, network requests, in-memory maps).
+- **[feat]** `init` now accepts a pre-parsed `DocumentNode` for the `schema`
+  parameter in addition to strings.
+- **[bugfix]** init types now reject unknown operations, unknown transform
+  properties, and excess return properties.
+- **[bugfix]** Replaced global mutable document cache with a per-`init` instance
+  cache.
+- **[bugfix]** Fixed missing parentheses in codegen for non-exhaustive union
+  arrays.
+
 # 0.4.5
 
 - **[bugfix]** Fixed codegen crash with recursive/circular input types.

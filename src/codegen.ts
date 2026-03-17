@@ -417,7 +417,8 @@ const serializeType = (
       if (
         type.value.optional ||
         (type.value.kind === "Object" &&
-          ((type.value.conditionals?.length ?? 0) -
+          ((type.value.conditionals?.length ?? 0) +
+            (type.value.nonExhaustive?.length ? 1 : 0) -
             (Object.keys(type.value.value).length ? 0 : 1)))
       ) {
         return `(${serializeType(type.value, variables, depth)})[]${

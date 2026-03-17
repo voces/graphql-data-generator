@@ -12,7 +12,7 @@ import {
   type Types,
   types,
 } from "../examples/board/types.ts";
-import { init } from "./init.ts";
+import { init } from "./index.ts";
 import { Patch } from "./types.ts";
 import { OperationMockFromType } from "./types.test.ts";
 
@@ -777,12 +777,9 @@ Deno.test("fragments", () => {
   });
 });
 
-Deno.test("fragments > deduplication", async () => {
+Deno.test("fragments > deduplication", () => {
   // Create a scenario where the same fragment is imported by multiple operations
   // The fragment should only appear once in the combined definitions
-
-  // Write temporary test files
-  const tmpDir = await Deno.makeTempDir();
 
   const schemaContent = `
     type Query {
@@ -807,17 +804,17 @@ Deno.test("fragments > deduplication", async () => {
     }
   `;
 
+  // Both queries include the same fragment inline (simulating #import resolution)
   const query1Content = `
-    #import "./UserFields.gql"
     query GetUser {
       user {
         ...UserFields
       }
     }
+    ${fragmentContent}
   `;
 
   const query2Content = `
-    #import "./UserFields.gql"
     query GetPost {
       post {
         id
@@ -827,14 +824,15 @@ Deno.test("fragments > deduplication", async () => {
         }
       }
     }
+    ${fragmentContent}
   `;
 
-  await Deno.writeTextFile(`${tmpDir}/schema.graphql`, schemaContent);
-  await Deno.writeTextFile(`${tmpDir}/UserFields.gql`, fragmentContent);
-  await Deno.writeTextFile(`${tmpDir}/GetUser.gql`, query1Content);
-  await Deno.writeTextFile(`${tmpDir}/GetPost.gql`, query2Content);
+  const files: Record<string, string> = {
+    "GetUser.gql": query1Content,
+    "GetPost.gql": query2Content,
+  };
 
-  const testSchema = await Deno.readTextFile(`${tmpDir}/schema.graphql`);
+  const customLoader = (path: string) => files[path];
 
   type TestQuery = {
     GetUser: { data: { user: { id: string; name: string } } };
@@ -861,13 +859,14 @@ Deno.test("fragments > deduplication", async () => {
     TestTypes,
     Record<string, never>
   >(
-    testSchema,
-    { GetUser: `${tmpDir}/GetUser.gql`, GetPost: `${tmpDir}/GetPost.gql` },
+    schemaContent,
+    { GetUser: "GetUser.gql", GetPost: "GetPost.gql" },
     {},
     {},
     { User: ["id", "name"], Post: ["id", "title", "author"] } as const,
     [],
     scalars,
+    { loadDocument: customLoader },
   )(() => ({}));
 
   // If fragments are deduplicated properly, both operations should work
@@ -880,7 +879,7 @@ Deno.test("fragments > deduplication", async () => {
   assertEquals(postResult.result.data.post.author.id, "scalar-ID-User");
 
   // The key test: verify fragment definitions are NOT duplicated in the query documents
-  // Both GetUser and GetPost import UserFields.gql, so without deduplication,
+  // Both GetUser and GetPost include UserFields fragment, so without deduplication,
   // the fragment would appear multiple times when allDefinitions is constructed
   const userQueryFragments = userResult.request.query.definitions.filter(
     (d: { kind: string; name?: { value: string } }) =>
@@ -901,7 +900,82 @@ Deno.test("fragments > deduplication", async () => {
     1,
     `Expected 1 UserFields fragment in GetPost query, got ${postQueryFragments.length}`,
   );
+});
 
-  // Clean up
-  await Deno.remove(tmpDir, { recursive: true });
+Deno.test("custom loadDocument > receives correct paths", () => {
+  const loadedPaths: string[] = [];
+
+  const customLoader = (path: string) => {
+    loadedPaths.push(path);
+    return Deno.readTextFileSync(path);
+  };
+
+  const build = init<Query, Mutation, Subscription, Types, Inputs>(
+    schema,
+    queries,
+    mutations,
+    subscriptions,
+    types,
+    inputs,
+    scalars,
+    { loadDocument: customLoader },
+  )(() => ({}));
+
+  // Call an operation to trigger loading
+  build.GetUsers();
+
+  // Verify our custom loader was called with the correct path
+  assertEquals(loadedPaths.includes("examples/board/GetUsers.gql"), true);
+});
+
+Deno.test("custom loadDocument > works with string return", () => {
+  let getUsersLoaderCalled = false;
+  const customLoader = (path: string) => {
+    if (path === "examples/board/GetUsers.gql") {
+      getUsersLoaderCalled = true;
+    }
+    return Deno.readTextFileSync(path);
+  };
+
+  const build = init<Query, Mutation, Subscription, Types, Inputs>(
+    schema,
+    queries,
+    mutations,
+    subscriptions,
+    types,
+    inputs,
+    scalars,
+    { loadDocument: customLoader },
+  )(() => ({}));
+
+  const result = build.GetUsers();
+  // Verify the custom loader was called and query was parsed correctly
+  assertEquals(getUsersLoaderCalled, true);
+  assertEquals(result.request.query.kind, Kind.DOCUMENT);
+});
+
+Deno.test("custom loadDocument > works with DocumentNode return", () => {
+  let getUsersLoaderCalled = false;
+  const customLoader = (path: string) => {
+    if (path === "examples/board/GetUsers.gql") {
+      getUsersLoaderCalled = true;
+    }
+    return parse(Deno.readTextFileSync(path));
+  };
+
+  const build = init<Query, Mutation, Subscription, Types, Inputs>(
+    schema,
+    queries,
+    mutations,
+    subscriptions,
+    types,
+    inputs,
+    scalars,
+    { loadDocument: customLoader },
+  )(() => ({}));
+
+  const result = build.GetUsers();
+  // Verify the custom loader was called and pre-parsed document was used
+  assertEquals(getUsersLoaderCalled, true);
+  assertEquals(result.request.query.kind, Kind.DOCUMENT);
 });

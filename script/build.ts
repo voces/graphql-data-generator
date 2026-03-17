@@ -44,6 +44,10 @@ await build({
     path: "./src/cli.ts",
   }, {
     kind: "export",
+    name: "./browser",
+    path: "./src/browser.ts",
+  }, {
+    kind: "export",
     name: "./plugin",
     path: "./src/plugin.cjs",
   }, {

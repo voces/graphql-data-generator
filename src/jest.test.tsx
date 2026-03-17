@@ -22,7 +22,7 @@ import {
   type Types,
   types,
 } from "../examples/board/types.ts";
-import { init } from "./init.ts";
+import { init } from "./index.ts";
 import { afterEach, beforeEach, it } from "jsr:@std/testing/bdd";
 
 beforeEach(() => {

@@ -4,6 +4,7 @@
   "editor.detectIndentation": false,
   "cSpell.words": [
     "codegen",
+    "nonnullable",
     "notypenames",
     "refetches",
     "unaliased"

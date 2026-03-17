@@ -1341,6 +1341,129 @@ Deno.test("union fragments with discriminated types", () => {
     `),
   );
 });
+Deno.test("non-exhaustive union array via fragment spread has parentheses", () => {
+  assertEquals(
+    codegen(
+      `
+      union Expr = BinaryExpr | LiteralExpr | FieldExpr
+
+      type BinaryExpr {
+        operator: String!
+        left: Expr!
+        right: Expr!
+      }
+
+      type LiteralExpr {
+        value: String!
+      }
+
+      type FieldExpr {
+        fieldName: String!
+      }
+
+      type Rule {
+        conditions: [Expr!]!
+      }
+
+      type Query {
+        rule: Rule!
+      }
+      `,
+      [{
+        path: "fragments.gql",
+        content: `
+        fragment ExprFragment on Expr {
+          ... on BinaryExpr {
+            operator
+          }
+        }
+        `,
+      }, {
+        path: "query.gql",
+        content: `
+        #import "./fragments.gql"
+
+        query GetRule {
+          rule {
+            conditions {
+              ...ExprFragment
+            }
+          }
+        }
+        `,
+      }],
+    ),
+    trimIndent(`
+    type String = string;
+
+    type ExprFragment = {
+      operator: String;
+      __typename: "BinaryExpr";
+    };
+
+    type Expr = BinaryExpr | LiteralExpr | FieldExpr;
+
+    type BinaryExpr = {
+      __typename: "BinaryExpr";
+      operator: String;
+    };
+
+    type LiteralExpr = {
+      __typename: "LiteralExpr";
+
+    };
+
+    type FieldExpr = {
+      __typename: "FieldExpr";
+
+    };
+
+    type Rule = {
+      __typename: "Rule";
+      conditions: Expr[];
+    };
+
+    export type Types = {
+      ExprFragment: ExprFragment;
+
+      Expr: Expr;
+      BinaryExpr: BinaryExpr;
+      LiteralExpr: LiteralExpr;
+      FieldExpr: FieldExpr;
+      Rule: Rule;
+    };
+
+    export const types = {
+      ExprFragment: ["operator"],
+
+      Expr: [],
+      BinaryExpr: ["operator"],
+      LiteralExpr: [],
+      FieldExpr: [],
+      Rule: ["conditions"],
+    } as const;
+
+    type GetRule = {
+      rule: {
+        __typename: "Rule";
+        conditions: ({
+          __typename: "BinaryExpr";
+          operator: String;
+        } | { __typename: "LiteralExpr" | "FieldExpr" })[];
+      };
+    };
+
+    export type Query = {
+      GetRule: { data: GetRule; };
+    };
+
+    export const queries = {
+      GetRule: "query.gql",
+    };
+
+    `),
+  );
+});
 Deno.test("nested fragments export all referenced types", () => {
   assertEquals(
     codegen(
