@@ -1,3 +1,10 @@
+# 0.4.7
+
+- **[bugfix]** Merge sub-selections when a fragment spread and a direct field
+  selection share a response key, instead of overwriting.
+- **[bugfix]** Inline fragments on a union/interface member no longer leak their
+  fields onto sibling members.
+
 # 0.4.6
 
 - **[feat]** Added `graphql-data-generator/browser` entry point for browser

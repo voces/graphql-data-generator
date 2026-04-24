@@ -951,6 +951,12 @@ Deno.test("deeply nested union merging issue", () => {
 
     type Content = ImageContent;
 
+    type TextContent = {
+      __typename: "TextContent";
+      id: ID;
+      text: String;
+    };
+
     type ImageContent = {
       __typename: "ImageContent";
       id: ID;
@@ -966,12 +972,14 @@ Deno.test("deeply nested union merging issue", () => {
 
     export type Types = {
       Content: Content;
+      TextContent: TextContent;
       ImageContent: ImageContent;
       Post: Post;
     };
 
     export const types = {
       Content: [],
+      TextContent: ["id", "text"],
       ImageContent: ["id", "url"],
       Post: ["id", "title", "contentList"],
     } as const;
@@ -1051,6 +1059,12 @@ Deno.test("union type merging prevention", () => {
 
     type SearchResult = Post;
 
+    type User = {
+      __typename: "User";
+      id: ID;
+      name: String;
+    };
+
     type Post = {
       __typename: "Post";
       id: ID;
@@ -1059,11 +1073,13 @@ Deno.test("union type merging prevention", () => {
 
     export type Types = {
       SearchResult: SearchResult;
+      User: User;
       Post: Post;
     };
 
     export const types = {
       SearchResult: [],
+      User: ["id", "name"],
       Post: ["id", "title"],
     } as const;
 
@@ -1791,6 +1807,207 @@ Deno.test("self-recursive input type", () => {
 
     export const queries = {
       Q: "q.gql",
+    };
+
+    `),
+  );
+});
+
+Deno.test("fragment spread merges with overlapping field selection", () => {
+  // Per the GraphQL spec, when a fragment spread and a direct field selection
+  // target the same response key, their sub-selections are merged rather than
+  // one overwriting the other. Regression check: previously the fragment's
+  // `bar { status }` was dropped entirely from the query result, but `Status`
+  // was still emitted as a top-level type via the fragment.
+  assertEquals(
+    codegen(
+      `
+      enum Status {
+        ACTIVE
+        INACTIVE
+      }
+
+      enum Priority {
+        LOW
+        HIGH
+      }
+
+      type Bar {
+        status: Status
+        priority: Priority
+      }
+
+      type Foo {
+        bar: Bar
+      }
+
+      type Query {
+        foo: Foo
+      }
+      `,
+      [{
+        path: "FooFragment.gql",
+        content: `
+          fragment FooFragment on Foo {
+            bar {
+              status
+            }
+          }
+        `,
+      }, {
+        path: "query.gql",
+        content: `
+          #import "./FooFragment.gql"
+
+          query GetFoo {
+            foo {
+              ...FooFragment
+              bar {
+                priority
+              }
+            }
+          }
+        `,
+      }],
+    ),
+    trimIndent(`
+    type Status = "ACTIVE" | "INACTIVE";
+
+    type Priority = "LOW" | "HIGH";
+
+    type FooFragment = {
+      bar: {
+        __typename: "Bar";
+        status: Status | null;
+      } | null;
+      __typename: "Foo";
+    };
+
+    type Bar = {
+      __typename: "Bar";
+      status: Status | null;
+      priority: Priority | null;
+    };
+
+    type Foo = {
+      __typename: "Foo";
+      bar: Bar | null;
+    };
+
+    export type Types = {
+      FooFragment: FooFragment;
+
+      Bar: Bar;
+      Foo: Foo;
+    };
+
+    export const types = {
+      FooFragment: ["bar"],
+
+      Bar: ["status", "priority"],
+      Foo: ["bar"],
+    } as const;
+
+    type GetFoo = {
+      foo: {
+        __typename: "Foo";
+        bar: {
+          __typename: "Bar";
+          status: Status | null;
+          priority: Priority | null;
+        } | null;
+      } | null;
+    };
+
+    export type Query = {
+      GetFoo: { data: GetFoo; };
+    };
+
+    export const queries = {
+      GetFoo: "query.gql",
+    };
+
+    `),
+  );
+});
+
+Deno.test("inline fragment on union does not leak fields to other members", () => {
+  // Regression: selecting `... on Foo { id }` on a union was propagating `id`
+  // to every union member, so a sibling `Bar` with `id: MyEnum!` would emit
+  // `id: MyEnum` in its type declaration while `MyEnum` itself was never
+  // referenced — producing a dangling reference.
+  assertEquals(
+    codegen(
+      `
+      enum MyEnum { A B }
+
+      type Foo {
+        id: ID!
+      }
+
+      type Bar {
+        id: MyEnum!
+      }
+
+      union FooBar = Foo | Bar
+
+      type Query {
+        result: FooBar
+      }
+      `,
+      [{
+        path: "q.gql",
+        content: `
+          query GetResult {
+            result {
+              ... on Foo {
+                id
+              }
+            }
+          }
+        `,
+      }],
+    ),
+    trimIndent(`
+    type ID = string;
+
+    type Foo = {
+      __typename: "Foo";
+      id: ID;
+    };
+
+    type Bar = {
+      __typename: "Bar";
+
+    };
+
+    type FooBar = Foo | Bar;
+
+    export type Types = {
+      Foo: Foo;
+      Bar: Bar;
+      FooBar: FooBar;
+    };
+
+    export const types = {
+      Foo: ["id"],
+      Bar: [],
+      FooBar: [],
+    } as const;
+
+    type GetResult = {
+      result: {
+        __typename: "Foo";
+        id: ID;
+      } | { __typename: "Bar" } | null;
+    };
+
+    export type Query = {
+      GetResult: { data: GetResult; };
+    };
+
+    export const queries = {
+      GetResult: "q.gql",
     };
 
     `),

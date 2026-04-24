@@ -41,6 +41,41 @@ type SerializableType =
   | { kind: "Union"; value: SerializableType[]; optional: boolean }
   | { kind: "StringLiteral"; value: string; optional: boolean };
 
+const mergeSerializable = (
+  existing: SerializableType | undefined,
+  incoming: SerializableType,
+): SerializableType => {
+  if (!existing) return incoming;
+  if (existing.kind === "Object" && incoming.kind === "Object") {
+    const merged: Record<string, SerializableType> = { ...existing.value };
+    for (const [k, v] of Object.entries(incoming.value)) {
+      merged[k] = mergeSerializable(merged[k], v);
+    }
+    const typenameDesc =
+      Object.getOwnPropertyDescriptor(existing.value, "__typename") ??
+        Object.getOwnPropertyDescriptor(incoming.value, "__typename");
+    if (typenameDesc) Object.defineProperty(merged, "__typename", typenameDesc);
+    return {
+      kind: "Object",
+      value: merged,
+      conditionals: [
+        ...(existing.conditionals ?? []),
+        ...(incoming.conditionals ?? []),
+      ],
+      nonExhaustive: existing.nonExhaustive ?? incoming.nonExhaustive,
+      optional: existing.optional && incoming.optional,
+    };
+  }
+  if (existing.kind === "List" && incoming.kind === "List") {
+    return {
+      kind: "List",
+      value: mergeSerializable(existing.value, incoming.value),
+      optional: existing.optional && incoming.optional,
+    };
+  }
+  return incoming;
+};
+
 const getType = (
   { type, ...props }: {
     type: NamedTypeNode | ListTypeNode | NonNullTypeNode;
@@ -105,12 +140,27 @@ const getType = (
               },
             });
           }
-          union[group]![name] = value;
+          union[group][name] = mergeSerializable(union[group][name], value);
           const def = props.definitions[actualTypeName];
           // Use originalName for tracking field usage when field is aliased
           const fieldNameForTracking = originalName ?? name;
           if (def) {
-            if (implementations.length) {
+            // Propagate to all implementations only when the selection comes
+            // from the outer type itself or from an interface that every
+            // implementation satisfies (e.g., a fragment on a shared
+            // interface). Selections from `... on ConcreteType` should be
+            // tracked only on that concrete type.
+            const shouldPropagate = implementations.length > 0 && (
+              actualTypeName === type.name.value ||
+              (def[0].kind === "InterfaceTypeDefinition" &&
+                implementations.every((impl) =>
+                  impl[0].kind === "ObjectTypeDefinition" &&
+                  (impl[0].interfaces?.some((i) =>
+                    i.name.value === actualTypeName
+                  ) ?? false)
+                ))
+            );
+            if (shouldPropagate) {
               for (const implementation of implementations) {
                 implementation[1].add(fieldNameForTracking);
               }
@@ -127,6 +177,12 @@ const getType = (
 
       if (def?.[0].kind === "UnionTypeDefinition") {
         def[1].add(type.name.value);
+        // Ensure every union member gets emitted (even if no fields were
+        // selected on it), since the union declaration references it by name.
+        for (const memberType of def[0].types ?? []) {
+          const member = props.definitions[memberType.name.value];
+          if (member) member[1].add(memberType.name.value);
+        }
 
         // This is a terrible solution and we should instead produce a tree that
         // is simplified
