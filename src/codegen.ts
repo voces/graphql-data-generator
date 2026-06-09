@@ -372,10 +372,26 @@ const getSelectionsType = (
             `Could not find fragment '${selection.name.value}' in '${name}'`,
           );
         }
+        const fragmentTypeName = fragment.typeCondition.name.value;
+        // A fragment spread only forms its own discriminated group when it
+        // narrows the parent to a more specific type (i.e. the parent is a
+        // union/interface and the fragment targets a different concrete
+        // member). When the fragment is on the same type as the parent — or on
+        // an interface the parent already implements — its fields simply merge
+        // into the current selection set rather than producing a `|` union.
+        const parentDef = definitions[name]?.[0];
+        const fragmentDef = definitions[fragmentTypeName]?.[0];
+        const isMerge = fragmentTypeName === name ||
+          parentDef?.kind === "ObjectTypeDefinition" ||
+          (fragmentDef?.kind === "InterfaceTypeDefinition" &&
+            !!parentDef && "interfaces" in parentDef &&
+            (parentDef.interfaces?.some((i) =>
+              i.name.value === fragmentTypeName
+            ) ?? false));
         // Fragment is automatically considered used
         selectionTypes.push(
           ...getSelectionsType(
-            fragment.typeCondition.name.value,
+            fragmentTypeName,
             fragment.selectionSet.selections,
             definitions,
             fragments,
@@ -386,7 +402,7 @@ const getSelectionsType = (
           ): SelectionType => [
             name,
             type,
-            group || fragment.typeCondition.name.value,
+            isMerge ? group : (group || fragmentTypeName),
             originalName,
           ]),
         );
