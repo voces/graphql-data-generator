@@ -157,7 +157,7 @@ type ResolveOperationConflicts<T, Name extends string, A, B, C, D> =
 type ResolveConflicts<Queries, Mutations, Subscriptions, Types, Inputs> =
   & ResolveOperationConflicts<
     Queries,
-    "queries",
+    "query",
     Mutations,
     Subscriptions,
     Types,
@@ -165,7 +165,7 @@ type ResolveConflicts<Queries, Mutations, Subscriptions, Types, Inputs> =
   >
   & ResolveOperationConflicts<
     Mutations,
-    "mutations",
+    "mutation",
     Queries,
     Subscriptions,
     Types,
@@ -173,7 +173,7 @@ type ResolveConflicts<Queries, Mutations, Subscriptions, Types, Inputs> =
   >
   & ResolveOperationConflicts<
     Subscriptions,
-    "subscriptions",
+    "subscription",
     Queries,
     Mutations,
     Types,
