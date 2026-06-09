@@ -1611,3 +1611,103 @@ Deno.test("operations > fragments > duplicate keys from multiple fragments", () 
   );
   assertEquals(userKeys.sort(), ["__typename", "email", "id", "name"].sort());
 });
+
+// ---------------------------------------------------------------------------
+// Additional GraphQL feature coverage
+// ---------------------------------------------------------------------------
+
+Deno.test("interfaces > second-order interface (interface implements interface)", () => {
+  const schema = parse(`
+    interface Node { id: ID! }
+    interface Entity implements Node { id: ID! name: String! }
+    type User implements Entity & Node { id: ID! name: String! }
+    type Query { node: Node! }
+  `).definitions;
+
+  // Resolving the root interface should walk to the concrete object type that
+  // only transitively implements it via a second interface.
+  assertEquals(proxy(schema, scalars, "Node"), {
+    __typename: "User",
+    id: "scalar-ID-User",
+    name: "scalar-String-User",
+  });
+});
+
+Deno.test("interfaces > type implementing multiple interfaces", () => {
+  const schema = parse(`
+    interface A { a: String! }
+    interface B { b: String! }
+    type T implements A & B { a: String! b: String! c: String! }
+    type Query { fromA: A! fromB: B! }
+  `).definitions;
+
+  // A single object implements both interfaces, so resolving from either
+  // interface yields the same concrete type with every field generated.
+  assertEquals(proxy(schema, scalars, "A"), {
+    __typename: "T",
+    a: "scalar-String-T",
+    b: "scalar-String-T",
+    c: "scalar-String-T",
+  });
+  assertEquals(
+    (proxy(schema, scalars, "B") as { __typename: string }).__typename,
+    "T",
+  );
+});
+
+Deno.test("objects > inline fragment without a type condition", () => {
+  const schema = parse(`
+    type Query { u: U! }
+    type U { id: ID! name: String! }
+  `).definitions;
+  const query = `query Q { u { id ... { name } } }`;
+  type T = { data: { u: { __typename: "U"; id: string; name: string } } };
+
+  // An inline fragment with no type condition contributes its fields to the
+  // enclosing object selection.
+  assertEquals(operation<T>(schema, scalars, query).result.data, {
+    u: { __typename: "U", id: "scalar-ID-U", name: "scalar-String-U" },
+  });
+});
+
+Deno.test("unions > __typename-only selection resolves a member", () => {
+  const schema = parse(`
+    union R = A | B
+    type A { a: String! }
+    type B { b: String! }
+    type Query { r: R! }
+  `).definitions;
+  const query = `query Q { r { __typename } }`;
+  type T = { data: { r: { __typename: "A" | "B" } } };
+
+  // With nothing to disambiguate, the first union member is selected and only
+  // __typename is emitted.
+  assertEquals(operation<T>(schema, scalars, query).result.data, {
+    r: { __typename: "A" },
+  });
+});
+
+Deno.test("operations > aliasing the same field with different arguments", () => {
+  const schema = parse(`type Query { f(x: Int): String! }`).definitions;
+  const query = `query Q { a: f(x: 1) b: f(x: 2) }`;
+  type T = { data: { a: string; b: string } };
+
+  assertEquals(operation<T>(schema, scalars, query).result.data, {
+    a: "scalar-String-Query",
+    b: "scalar-String-Query",
+  });
+});
+
+Deno.test("objects > arrays > index greater than nine", () => {
+  // Regression: array indexes above 9 must be parsed numerically rather than
+  // lexically, growing the array to the correct length.
+  const result = proxy<string[]>(
+    definitions,
+    scalars,
+    "Query.nonnullableNonnullableScalars",
+    { 10: "x" },
+  );
+  assertEquals(result.length, 11);
+  assertEquals(result[10], "x");
+  assertEquals(result[0], "scalar-String-Query");
+});
