@@ -1,6 +1,7 @@
 import type {
   ConstValueNode,
   DefinitionNode,
+  DirectiveNode,
   DocumentNode,
   EnumTypeDefinitionNode,
   FieldNode,
@@ -355,6 +356,7 @@ const resolveValue = <T>(
     prop: string;
     input: boolean;
     selectionSet?: SelectionSetNode;
+    variables?: Record<string, unknown>;
   },
 ) => {
   if (type.kind !== Kind.NON_NULL_TYPE) return ctx.input ? undefined : null;
@@ -399,7 +401,11 @@ const resolveValue = <T>(
       scalars,
       ctx.path ? `${ctx.path}.${ctx.prop}` : fieldTypeDefinitions[0].name.value,
       [],
-      { selectionSet: ctx.selectionSet, nonNull: true },
+      {
+        selectionSet: ctx.selectionSet,
+        variables: ctx.variables,
+        nonNull: true,
+      },
     );
   }
 
@@ -408,13 +414,43 @@ const resolveValue = <T>(
   );
 };
 
+/**
+ * Evaluates `@skip`/`@include` directives on a selection. `if` arguments may be
+ * constant booleans or operation variables, which are resolved against the
+ * provided (already materialized) operation variables.
+ */
+const isExcludedByDirectives = (
+  directives: readonly DirectiveNode[] | undefined,
+  variables: Record<string, unknown> | undefined,
+): boolean => {
+  if (!directives?.length) return false;
+  const resolveIf = (directive: DirectiveNode): boolean => {
+    const arg = directive.arguments?.find((a) => a.name.value === "if");
+    if (!arg) return false;
+    if (arg.value.kind === Kind.BOOLEAN) return arg.value.value;
+    if (arg.value.kind === Kind.VARIABLE) {
+      return Boolean(variables?.[arg.value.name.value]);
+    }
+    return false;
+  };
+  for (const directive of directives) {
+    if (directive.name.value === "skip" && resolveIf(directive)) return true;
+    if (directive.name.value === "include" && !resolveIf(directive)) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const getSelectionField = (
   definitions: readonly DefinitionNode[],
   selectionSet: SelectionSetNode,
   selection: string,
   typename?: string,
+  variables?: Record<string, unknown>,
 ): FieldNode | undefined => {
   for (const s of selectionSet.selections) {
+    if (isExcludedByDirectives(s.directives, variables)) continue;
     switch (s.kind) {
       case Kind.FIELD:
         if ((s.alias?.value ?? s.name.value) === selection) return s;
@@ -427,12 +463,15 @@ const getSelectionField = (
         if (!definition) {
           throw new Error(`Could not find fragment ${s.name.value}`);
         }
-        return getSelectionField(
+        const value = getSelectionField(
           definitions,
           definition.selectionSet,
           selection,
           typename,
+          variables,
         );
+        if (value) return value;
+        break;
       }
       case Kind.INLINE_FRAGMENT: {
         if (
@@ -444,6 +483,7 @@ const getSelectionField = (
             s.selectionSet,
             selection,
             typename,
+            variables,
           );
           if (value) return value;
         }
@@ -457,8 +497,10 @@ const getSelectionSetSelection = (
   selectionSet: SelectionSetNode,
   selection: string,
   typename?: string,
+  variables?: Record<string, unknown>,
 ): SelectionSetNode | undefined => {
   for (const s of selectionSet.selections) {
+    if (isExcludedByDirectives(s.directives, variables)) continue;
     switch (s.kind) {
       case Kind.FIELD:
         if ((s.alias?.value ?? s.name.value) === selection) {
@@ -473,12 +515,15 @@ const getSelectionSetSelection = (
         if (!definition) {
           throw new Error(`Could not find fragment ${s.name.value}`);
         }
-        return getSelectionSetSelection(
+        const value = getSelectionSetSelection(
           definitions,
           definition.selectionSet,
           selection,
           typename,
+          variables,
         );
+        if (value) return value;
+        break;
       }
       case Kind.INLINE_FRAGMENT: {
         if (
@@ -490,6 +535,7 @@ const getSelectionSetSelection = (
             s.selectionSet,
             selection,
             typename,
+            variables,
           );
           if (value) return value;
         }
@@ -502,9 +548,11 @@ const selectionSetToKeys = (
   definitions: readonly DefinitionNode[],
   selectionSet: SelectionSetNode,
   typename: string,
+  variables?: Record<string, unknown>,
 ) => {
   const keys = new Set<string>();
   for (const s of selectionSet.selections) {
+    if (isExcludedByDirectives(s.directives, variables)) continue;
     switch (s.kind) {
       case Kind.FIELD:
         keys.add(s.alias?.value ?? s.name.value);
@@ -522,6 +570,7 @@ const selectionSetToKeys = (
             definitions,
             definition.selectionSet,
             typename,
+            variables,
           )
         ) keys.add(key);
         break;
@@ -536,6 +585,7 @@ const selectionSetToKeys = (
               definitions,
               s.selectionSet,
               typename,
+              variables,
             )
           ) keys.add(key);
         }
@@ -586,12 +636,15 @@ export const _proxy = <T>(
     prev,
     resolvedType = resolveType(definitions, path),
     selectionSet,
+    variables,
     nonNull,
   }: {
     prev?: T;
     /** Used to handle lists */
     resolvedType?: ReturnType<typeof resolveType>;
     selectionSet?: SelectionSetNode;
+    /** Resolved operation variables, used to evaluate `@skip`/`@include`. */
+    variables?: Record<string, unknown>;
     nonNull?: boolean;
   } = {},
 ): T => {
@@ -614,6 +667,7 @@ export const _proxy = <T>(
     if (patches.length) {
       prev = _proxy(definitions, scalars, path, patches.slice(0, -1), {
         selectionSet,
+        variables,
       });
     }
   }
@@ -623,7 +677,7 @@ export const _proxy = <T>(
     ? prev ? rawPatch(prev) : undefined
     : rawPatch;
   if (patch === clear) {
-    return _proxy(definitions, scalars, path, [], { selectionSet });
+    return _proxy(definitions, scalars, path, [], { selectionSet, variables });
   }
 
   if (type.kind !== Kind.NON_NULL_TYPE) {
@@ -643,7 +697,7 @@ export const _proxy = <T>(
 
     const value = (patches.at(-1) ?? []) as Array<unknown>;
     if (value === clear) {
-      return _proxy(definitions, scalars, path, [], { selectionSet });
+      return _proxy(definitions, scalars, path, [], { selectionSet, variables });
     }
     const previousArray = (prev ?? []) as Array<unknown>;
 
@@ -683,6 +737,7 @@ export const _proxy = <T>(
           prev: previousArray[i],
           resolvedType: { ...resolvedType, type: type.type },
           selectionSet,
+          variables,
         },
       );
     }
@@ -707,6 +762,8 @@ export const _proxy = <T>(
             definitions,
             selectionSet,
             prop,
+            undefined,
+            variables,
           )
           : undefined;
         const unaliased = selectionField ? selectionField.name.value : prop;
@@ -727,7 +784,7 @@ export const _proxy = <T>(
               scalars,
               `${path}.${unaliased}`,
               [],
-              { selectionSet },
+              { selectionSet, variables },
             );
           }
 
@@ -749,8 +806,11 @@ export const _proxy = <T>(
                       definitions,
                       selectionSet,
                       unaliased,
+                      undefined,
+                      variables,
                     )
                     : undefined,
+                  variables,
                 },
               );
             }
@@ -771,8 +831,11 @@ export const _proxy = <T>(
                     definitions,
                     selectionSet,
                     unaliased,
+                    undefined,
+                    variables,
                   )
                   : undefined,
+                variables,
                 nonNull: true,
               },
             );
@@ -801,8 +864,15 @@ export const _proxy = <T>(
             path,
             prop: unaliased,
             selectionSet: selectionSet
-              ? getSelectionSetSelection(definitions, selectionSet, prop)
+              ? getSelectionSetSelection(
+                definitions,
+                selectionSet,
+                prop,
+                undefined,
+                variables,
+              )
               : undefined,
+            variables,
             input: definition.kind === Kind.INPUT_OBJECT_TYPE_DEFINITION,
           },
         ) as T[keyof T];
@@ -813,6 +883,7 @@ export const _proxy = <T>(
           definitions,
           selectionSet,
           definition.name.value,
+          variables,
         )
         : definition.fields?.map((f) => f.name.value) ?? [];
       if (
@@ -854,6 +925,7 @@ export const _proxy = <T>(
       return _proxy(definitions, scalars, concreteType.name.value, patches, {
         prev,
         selectionSet,
+        variables,
         nonNull: true,
       });
     }
@@ -983,6 +1055,10 @@ export const _proxy = <T>(
       // Allow explicitly setting data to null (e.g., for error responses)
       if (dataPatch !== null) {
         for (const selection of definition.selectionSet.selections ?? []) {
+          // `@skip`/`@include` are resolved against the operation's variables.
+          if (isExcludedByDirectives(selection.directives, mock.variables)) {
+            continue;
+          }
           switch (selection.kind) {
             case Kind.FIELD: {
               const prop = selection.alias?.value ?? selection.name.value;
@@ -1001,7 +1077,10 @@ export const _proxy = <T>(
                   scalars,
                   `${operationKey}.${selection.name.value}`,
                   [],
-                  { selectionSet: selection.selectionSet },
+                  {
+                    selectionSet: selection.selectionSet,
+                    variables: mock.variables,
+                  },
                 );
                 continue;
               }
@@ -1014,6 +1093,7 @@ export const _proxy = <T>(
                 {
                   prev: mockPrev?.data?.[prop],
                   selectionSet: selection.selectionSet,
+                  variables: mock.variables,
                 },
               );
 
@@ -1081,6 +1161,7 @@ export const _proxy = <T>(
         {
           prev,
           selectionSet: definition.selectionSet,
+          variables,
           nonNull: true,
         },
       );

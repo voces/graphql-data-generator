@@ -1,5 +1,10 @@
 # 0.4.8
 
+- **[feat]** Honor `@skip` / `@include` directives on operation selections
+  (fields, fragment spreads, and inline fragments). The `if` argument is
+  resolved against the operation mock's variables, so conditional fields are
+  driven by the variable value, e.g.
+  `build.GetUser({ variables: { hideEmail: true } })`.
 - **[bugfix]** `extend type`, `extend input`, `extend interface`, `extend enum`,
   and `extend union` definitions are now folded into their base types instead of
   being ignored (extensions previously dropped fields/values, and extended enums

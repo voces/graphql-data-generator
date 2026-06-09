@@ -1782,3 +1782,128 @@ Deno.test("operations > name colliding with a type resolves the operation", () =
     { data: { search: { __typename: "Search", id: "scalar-ID-Search" } } },
   );
 });
+
+// ---------------------------------------------------------------------------
+// @skip / @include directives (resolved against operation variables)
+// ---------------------------------------------------------------------------
+
+const directiveSchema = parse(`
+  type Query { a: String! b: String! u: U! }
+  type U { id: ID! name: String! }
+`).definitions;
+
+Deno.test("directives > constant @skip(if: true) omits the field", () => {
+  assertEquals(
+    operation<{ data: { a: string; b?: string } }>(
+      directiveSchema,
+      scalars,
+      `query Q { a b @skip(if: true) }`,
+    ).result.data,
+    { a: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > constant @include(if: false) omits the field", () => {
+  assertEquals(
+    operation<{ data: { a: string; b?: string } }>(
+      directiveSchema,
+      scalars,
+      `query Q { a b @include(if: false) }`,
+    ).result.data,
+    { a: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @skip(if: $var) resolves against variables", () => {
+  const query = `query Q($hide: Boolean) { a b @skip(if: $hide) }`;
+  type T = { data: { a: string; b?: string }; variables: { hide?: boolean } };
+
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, { variables: { hide: true } })
+      .result.data,
+    { a: "scalar-String-Query" },
+  );
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, { variables: { hide: false } })
+      .result.data,
+    { a: "scalar-String-Query", b: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @include(if: $var) resolves against variables", () => {
+  const query = `query Q($show: Boolean) { a b @include(if: $show) }`;
+  type T = { data: { a: string; b?: string }; variables: { show?: boolean } };
+
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, { variables: { show: true } })
+      .result.data,
+    { a: "scalar-String-Query", b: "scalar-String-Query" },
+  );
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, { variables: { show: false } })
+      .result.data,
+    { a: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @skip on an aliased field", () => {
+  // Exercises the lazy proxy path: aliases are resolved on property access,
+  // after generation returns, so variables must be captured by the proxy.
+  assertEquals(
+    operation<{ data: { x: string; y?: string }; variables: { hide?: boolean } }>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { x: a y: b @skip(if: $hide) }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { x: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @skip on a nested field", () => {
+  assertEquals(
+    operation<{ data: { u: { id: string; name?: string } } }>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id name @skip(if: $hide) } }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});
+
+Deno.test("directives > @skip on a fragment spread", () => {
+  assertEquals(
+    operation<{ data: { u: { id: string; name?: string } } }>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id ...F @skip(if: $hide) } } fragment F on U { name }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});
+
+Deno.test("directives > @skip on an inline fragment", () => {
+  assertEquals(
+    operation<{ data: { u: { id: string; name?: string } } }>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id ... @skip(if: $hide) { name } } }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});
+
+Deno.test("directives > @skip on a field inside a fragment", () => {
+  assertEquals(
+    operation<{ data: { u: { id: string; name?: string } } }>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id ...F } } fragment F on U { name @skip(if: $hide) }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});

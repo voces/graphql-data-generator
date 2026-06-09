@@ -238,6 +238,26 @@ Operations:
 When defining custom transforms, the `default` transform has special meaning: it
 will be automatically applied as the first patch to all instances.
 
+## Directives
+
+`@skip` and `@include` on operation selections (fields, fragment spreads, and
+inline fragments) are honored when building operation mocks. A constant `if`
+argument is resolved directly, while a variable `if` argument is resolved
+against the mock's variables — so you control conditional fields by setting the
+variable:
+
+```ts
+// query GetUser($hideEmail: Boolean!) {
+//   user { id email @skip(if: $hideEmail) }
+// }
+
+build.GetUser({ variables: { hideEmail: false } }); // data.user has `email`
+build.GetUser({ variables: { hideEmail: true } }); // data.user omits `email`
+```
+
+Directives apply to operations, where variables exist. Canonical objects
+(`build.User()`) are selection-independent and are unaffected.
+
 ## Testing
 
 `graphql-data-generator` also provides test utilities that work seamlessly with
