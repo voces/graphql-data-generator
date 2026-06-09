@@ -1013,11 +1013,17 @@ Deno.test("operations > name conflicting with a type is prefixed", () => {
     "Search",
   );
 
-  // Operation builder is prefixed to avoid the collision, and is a distinct
-  // builder from the object one.
+  // Operation builder is prefixed to avoid the collision, is distinct from the
+  // object builder, and resolves the operation (not the same-named type).
   const op = (conflictBuild as unknown as Record<
     string,
-    () => { request: { query: { kind: string }; variables?: unknown } }
+    () => {
+      request: { query: { kind: string }; variables?: unknown };
+      result: { data?: unknown };
+    }
   >).querySearch();
   assertEquals(op.request.query.kind, Kind.DOCUMENT);
+  assertEquals(op.result.data, {
+    search: { __typename: "Search", id: "scalar-ID-Search" },
+  });
 });

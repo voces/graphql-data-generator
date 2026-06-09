@@ -59,6 +59,71 @@ export const withGetDefaultPatch = <T>(
 
 const builtInScalars = ["Int", "Float", "String", "Boolean", "ID"];
 
+const extensionToBaseKind: Partial<Record<Kind, Kind>> = {
+  [Kind.OBJECT_TYPE_EXTENSION]: Kind.OBJECT_TYPE_DEFINITION,
+  [Kind.INTERFACE_TYPE_EXTENSION]: Kind.INTERFACE_TYPE_DEFINITION,
+  [Kind.INPUT_OBJECT_TYPE_EXTENSION]: Kind.INPUT_OBJECT_TYPE_DEFINITION,
+  [Kind.ENUM_TYPE_EXTENSION]: Kind.ENUM_TYPE_DEFINITION,
+  [Kind.UNION_TYPE_EXTENSION]: Kind.UNION_TYPE_DEFINITION,
+};
+
+/**
+ * Folds `extend type`/`input`/`interface`/`enum`/`union` definitions into their
+ * base definitions so downstream resolution sees a single, complete definition.
+ * Returns the input untouched (no allocation) when there are no extensions.
+ */
+export const mergeExtensions = (
+  definitions: readonly DefinitionNode[],
+): readonly DefinitionNode[] => {
+  if (!definitions.some((d) => d.kind in extensionToBaseKind)) {
+    return definitions;
+  }
+
+  // deno-lint-ignore no-explicit-any
+  type Mutable = any;
+  const result: DefinitionNode[] = [];
+  const byKey = new Map<string, Mutable>();
+  const key = (kind: Kind, name: string) => `${kind}:${name}`;
+
+  // First pass: clone base definitions so extensions can be merged in-place.
+  for (const d of definitions) {
+    if (d.kind in extensionToBaseKind || !("name" in d) || !d.name) {
+      if (!(d.kind in extensionToBaseKind)) result.push(d);
+      continue;
+    }
+    const clone: Mutable = { ...d };
+    if ("fields" in d && d.fields) clone.fields = [...d.fields];
+    if ("values" in d && d.values) clone.values = [...d.values];
+    if ("types" in d && d.types) clone.types = [...d.types];
+    if ("interfaces" in d && d.interfaces) clone.interfaces = [...d.interfaces];
+    byKey.set(key(d.kind, d.name.value), clone);
+    result.push(clone);
+  }
+
+  // Second pass: merge each extension's members into its base definition.
+  for (const d of definitions) {
+    const baseKind = extensionToBaseKind[d.kind];
+    if (!baseKind || !("name" in d) || !d.name) continue;
+    const ext = d as Mutable;
+    let base = byKey.get(key(baseKind, d.name.value));
+    if (!base) {
+      // Extension without a base definition: promote it to a base.
+      base = { ...ext, kind: baseKind };
+      byKey.set(key(baseKind, d.name.value), base);
+      result.push(base);
+      continue;
+    }
+    if (ext.fields) base.fields = [...(base.fields ?? []), ...ext.fields];
+    if (ext.values) base.values = [...(base.values ?? []), ...ext.values];
+    if (ext.types) base.types = [...(base.types ?? []), ...ext.types];
+    if (ext.interfaces) {
+      base.interfaces = [...(base.interfaces ?? []), ...ext.interfaces];
+    }
+  }
+
+  return result;
+};
+
 const resolveType = (
   definitions: readonly DefinitionNode[],
   path: string,
@@ -76,7 +141,13 @@ const resolveType = (
     }
     const name = parts[i];
     if (!definition) {
+      // Prefer an operation definition for the root segment so an operation
+      // whose name collides with a type still resolves to the operation. Type
+      // references (later segments) never use the operation name as a root.
       definition = definitions.find((d): d is NamedDefinitionNode =>
+        d.kind === Kind.OPERATION_DEFINITION && "name" in d &&
+        d.name?.value === name
+      ) ?? definitions.find((d): d is NamedDefinitionNode =>
         "name" in d && d.name?.value === name
       );
       if (!definition && builtInScalars.includes(name)) {
@@ -155,8 +226,11 @@ const resolveType = (
       let t = type;
       while (t.kind !== Kind.NAMED_TYPE) t = t.type;
       const namedType = t;
+      // A field/argument type reference is never an operation, so ignore
+      // operation definitions that happen to share the type's name.
       definition = definitions.find((d): d is NamedDefinitionNode =>
-        "name" in d ? d.name?.value === namedType.name.value : false
+        d.kind !== Kind.OPERATION_DEFINITION && "name" in d &&
+        d.name?.value === namedType.name.value
       );
       if (!definition && builtInScalars.includes(namedType.name.value)) {
         definition = {
@@ -288,6 +362,7 @@ const resolveValue = <T>(
 
   type = type.type;
   const fieldTypeDefinitions = definitions.filter((d) =>
+    d.kind !== Kind.OPERATION_DEFINITION &&
     "name" in d &&
     d.name?.value === type.name.value
   );
@@ -1020,7 +1095,7 @@ export const proxy = <T>(
   scalars: Record<string, unknown | ((typename: string) => unknown)>,
   type: string,
   ...patches: (Patch<T> | ((prev: T) => Patch<T>))[]
-): T => _proxy(definitions, scalars, type, patches);
+): T => _proxy(mergeExtensions(definitions), scalars, type, patches);
 
 const constToValue = (value: ConstValueNode): unknown => {
   switch (value.kind) {
@@ -1072,7 +1147,7 @@ export const operation = <
   if (!operation.name?.value) throw new Error("Expected operation to be named");
 
   const { variables, data, error, errors, ...extra } = _proxy<O>(
-    [...definitions, ...document.definitions],
+    mergeExtensions([...definitions, ...document.definitions]),
     scalars,
     operation.name.value,
     patches as Patch<O>[], // Ignore error/errors, they're not patches

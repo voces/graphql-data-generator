@@ -1711,3 +1711,74 @@ Deno.test("objects > arrays > index greater than nine", () => {
   assertEquals(result[10], "x");
   assertEquals(result[0], "scalar-String-Query");
 });
+
+// ---------------------------------------------------------------------------
+// Bug fixes: schema extensions & operation/type name collisions
+// ---------------------------------------------------------------------------
+
+Deno.test("extensions > extend type adds fields", () => {
+  const schema = parse(`
+    type User { id: ID! }
+    extend type User { name: String! }
+  `).definitions;
+  assertEquals(proxy(schema, scalars, "User"), {
+    __typename: "User",
+    id: "scalar-ID-User",
+    name: "scalar-String-User",
+  });
+});
+
+Deno.test("extensions > extend input adds fields", () => {
+  const schema = parse(`
+    input I { a: String! }
+    extend input I { b: String! }
+    type Query { q(i: I): Boolean }
+  `).definitions;
+  assertEquals(proxy(schema, scalars, "I"), {
+    a: "scalar-String-I",
+    b: "scalar-String-I",
+  });
+});
+
+Deno.test("extensions > extend interface", () => {
+  const schema = parse(`
+    interface Node { id: ID! }
+    extend interface Node { createdAt: String! }
+    type User implements Node { id: ID! createdAt: String! }
+    type Query { n: Node! }
+  `).definitions;
+  assertEquals(proxy(schema, scalars, "Node"), {
+    __typename: "User",
+    id: "scalar-ID-User",
+    createdAt: "scalar-String-User",
+  });
+});
+
+Deno.test("extensions > extend enum merges values", () => {
+  const schema = parse(`
+    enum Role { ADMIN }
+    extend enum Role { GUEST }
+    type Query { r: Role! }
+  `).definitions;
+  // Field generation no longer throws on the base + extension pair, and the
+  // first declared value is still used as the default.
+  assertEquals(
+    (proxy(schema, scalars, "Query") as { r: string }).r,
+    "ADMIN",
+  );
+  assertEquals(proxy(schema, scalars, "Role"), "ADMIN");
+});
+
+Deno.test("operations > name colliding with a type resolves the operation", () => {
+  const schema = parse(`
+    type Search { id: ID! }
+    type Query { search: Search! }
+  `).definitions;
+  type T = { data: { search: { __typename: "Search"; id: string } } };
+  // Previously the type definition shadowed the operation, yielding an empty
+  // result and leaking the type's fields onto the mock.
+  assertEquals(
+    operation<T>(schema, scalars, `query Search { search { id } }`).result,
+    { data: { search: { __typename: "Search", id: "scalar-ID-Search" } } },
+  );
+});

@@ -27,6 +27,7 @@ import type {
 } from "./types.ts";
 import {
   _proxy,
+  mergeExtensions,
   operation,
   proxy as _proxy_unused,
   withGetDefaultPatch,
@@ -170,11 +171,12 @@ export const init = <
   Object.values(mutations).forEach((path) => collectFragments(path));
   Object.values(subscriptions).forEach((path) => collectFragments(path));
 
-  // Combine schema definitions with deduplicated fragment definitions
-  const allDefinitions = [
+  // Combine schema definitions with deduplicated fragment definitions, folding
+  // any `extend` definitions into their base types.
+  const allDefinitions = mergeExtensions([
     ...doc.definitions,
     ...fragmentDefinitionsMap.values(),
-  ];
+  ]);
 
   type FullBuild = Build<
     Query,
