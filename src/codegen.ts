@@ -21,7 +21,7 @@ import type {
 import { Kind, parse, printSchema } from "npm:graphql";
 import fg from "npm:fast-glob";
 import { join, relative } from "node:path";
-import { raise } from "./util.ts";
+import { absurd, raise } from "./util.ts";
 import process from "node:process";
 import {
   convertFactory,
@@ -409,7 +409,7 @@ const getSelectionsType = (
         break;
       }
       default:
-        throw new Error(`Unhandled selection kind '${selection.kind}'`);
+        absurd(selection);
     }
   }
   return selectionTypes;

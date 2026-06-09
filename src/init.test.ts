@@ -13,7 +13,7 @@ import {
   types,
 } from "../examples/board/types.ts";
 import { init } from "./index.ts";
-import { Patch } from "./types.ts";
+import { OperationMock, Patch } from "./types.ts";
 import { OperationMockFromType } from "./types.test.ts";
 
 const schema = await Deno.readTextFile("examples/board/schema.graphql");
@@ -994,7 +994,7 @@ Deno.test("operations > name conflicting with a type is prefixed", () => {
     { Search: { data: { search: { id: string } } } },
     Record<string, never>,
     Record<string, never>,
-    { Search: Record<string, unknown> },
+    { Search: { __typename: "Search"; id: string } },
     Record<string, never>
   >(
     conflictSchema,
@@ -1008,20 +1008,16 @@ Deno.test("operations > name conflicting with a type is prefixed", () => {
   )(() => ({}));
 
   // Object builder keeps the bare type name.
-  assertEquals(
-    (conflictBuild.Search() as { __typename: string }).__typename,
-    "Search",
-  );
+  assertEquals(conflictBuild.Search().__typename, "Search");
 
-  // Operation builder is prefixed to avoid the collision, is distinct from the
-  // object builder, and resolves the operation (not the same-named type).
-  const op = (conflictBuild as unknown as Record<
-    string,
-    () => {
-      request: { query: { kind: string }; variables?: unknown };
-      result: { data?: unknown };
-    }
-  >).querySearch();
+  // Conflict resolution renames the operation builder to `querySearch` at
+  // runtime; the static Build type doesn't model that rename, so reaching the
+  // prefixed key requires a single cast.
+  const op = (conflictBuild as unknown as {
+    querySearch: () => OperationMock<{
+      search: { __typename: string; id: string };
+    }>;
+  }).querySearch();
   assertEquals(op.request.query.kind, Kind.DOCUMENT);
   assertEquals(op.result.data, {
     search: { __typename: "Search", id: "scalar-ID-Search" },

@@ -4,6 +4,7 @@ import type {
   DirectiveNode,
   DocumentNode,
   EnumTypeDefinitionNode,
+  EnumTypeExtensionNode,
   FieldNode,
   FragmentDefinitionNode,
   GraphQLError,
@@ -18,6 +19,7 @@ import type {
   SelectionSetNode,
   TypeNode,
   UnionTypeDefinitionNode,
+  UnionTypeExtensionNode,
 } from "npm:graphql";
 import { Kind, parse } from "npm:graphql";
 import type {
@@ -60,12 +62,92 @@ export const withGetDefaultPatch = <T>(
 
 const builtInScalars = ["Int", "Float", "String", "Boolean", "ID"];
 
+/** Type definitions that can be targeted by an `extend` definition. */
+type ExtendableDefinitionNode =
+  | ObjectTypeDefinitionNode
+  | InterfaceTypeDefinitionNode
+  | InputObjectTypeDefinitionNode
+  | EnumTypeDefinitionNode
+  | UnionTypeDefinitionNode;
+
+/** `extend` definitions, mirroring `ExtendableDefinitionNode`. */
+type ExtensionDefinitionNode =
+  | ObjectTypeExtensionNode
+  | InterfaceTypeExtensionNode
+  | InputObjectTypeExtensionNode
+  | EnumTypeExtensionNode
+  | UnionTypeExtensionNode;
+
 const extensionToBaseKind: Partial<Record<Kind, Kind>> = {
   [Kind.OBJECT_TYPE_EXTENSION]: Kind.OBJECT_TYPE_DEFINITION,
   [Kind.INTERFACE_TYPE_EXTENSION]: Kind.INTERFACE_TYPE_DEFINITION,
   [Kind.INPUT_OBJECT_TYPE_EXTENSION]: Kind.INPUT_OBJECT_TYPE_DEFINITION,
   [Kind.ENUM_TYPE_EXTENSION]: Kind.ENUM_TYPE_DEFINITION,
   [Kind.UNION_TYPE_EXTENSION]: Kind.UNION_TYPE_DEFINITION,
+};
+
+const extendableKinds: ReadonlySet<Kind> = new Set([
+  Kind.OBJECT_TYPE_DEFINITION,
+  Kind.INTERFACE_TYPE_DEFINITION,
+  Kind.INPUT_OBJECT_TYPE_DEFINITION,
+  Kind.ENUM_TYPE_DEFINITION,
+  Kind.UNION_TYPE_DEFINITION,
+]);
+
+const isExtension = (d: DefinitionNode): d is ExtensionDefinitionNode =>
+  d.kind in extensionToBaseKind;
+
+const isExtendable = (d: DefinitionNode): d is ExtendableDefinitionNode =>
+  extendableKinds.has(d.kind);
+
+/**
+ * Returns a copy of `base` with `extension`'s members appended. The cast on
+ * `extension` is sound because callers only pair an extension with the base of
+ * its corresponding kind (see `extensionToBaseKind`).
+ */
+const mergeExtensionInto = (
+  base: ExtendableDefinitionNode,
+  extension: ExtensionDefinitionNode,
+): ExtendableDefinitionNode => {
+  switch (base.kind) {
+    case Kind.OBJECT_TYPE_DEFINITION: {
+      const ext = extension as ObjectTypeExtensionNode;
+      return {
+        ...base,
+        interfaces: [...(base.interfaces ?? []), ...(ext.interfaces ?? [])],
+        fields: [...(base.fields ?? []), ...(ext.fields ?? [])],
+      };
+    }
+    case Kind.INTERFACE_TYPE_DEFINITION: {
+      const ext = extension as InterfaceTypeExtensionNode;
+      return {
+        ...base,
+        interfaces: [...(base.interfaces ?? []), ...(ext.interfaces ?? [])],
+        fields: [...(base.fields ?? []), ...(ext.fields ?? [])],
+      };
+    }
+    case Kind.INPUT_OBJECT_TYPE_DEFINITION: {
+      const ext = extension as InputObjectTypeExtensionNode;
+      return {
+        ...base,
+        fields: [...(base.fields ?? []), ...(ext.fields ?? [])],
+      };
+    }
+    case Kind.ENUM_TYPE_DEFINITION: {
+      const ext = extension as EnumTypeExtensionNode;
+      return {
+        ...base,
+        values: [...(base.values ?? []), ...(ext.values ?? [])],
+      };
+    }
+    case Kind.UNION_TYPE_DEFINITION: {
+      const ext = extension as UnionTypeExtensionNode;
+      return {
+        ...base,
+        types: [...(base.types ?? []), ...(ext.types ?? [])],
+      };
+    }
+  }
 };
 
 /**
@@ -76,49 +158,57 @@ const extensionToBaseKind: Partial<Record<Kind, Kind>> = {
 export const mergeExtensions = (
   definitions: readonly DefinitionNode[],
 ): readonly DefinitionNode[] => {
-  if (!definitions.some((d) => d.kind in extensionToBaseKind)) {
-    return definitions;
-  }
+  if (!definitions.some(isExtension)) return definitions;
 
-  // deno-lint-ignore no-explicit-any
-  type Mutable = any;
-  const result: DefinitionNode[] = [];
-  const byKey = new Map<string, Mutable>();
   const key = (kind: Kind, name: string) => `${kind}:${name}`;
 
-  // First pass: clone base definitions so extensions can be merged in-place.
+  // Collect base definitions, then fold every extension into its base. An
+  // extension may appear before or after the base it extends.
+  const baseKeys = new Set<string>();
+  const merged = new Map<string, ExtendableDefinitionNode>();
   for (const d of definitions) {
-    if (d.kind in extensionToBaseKind || !("name" in d) || !d.name) {
-      if (!(d.kind in extensionToBaseKind)) result.push(d);
-      continue;
+    if (isExtendable(d)) {
+      const k = key(d.kind, d.name.value);
+      baseKeys.add(k);
+      merged.set(k, d);
     }
-    const clone: Mutable = { ...d };
-    if ("fields" in d && d.fields) clone.fields = [...d.fields];
-    if ("values" in d && d.values) clone.values = [...d.values];
-    if ("types" in d && d.types) clone.types = [...d.types];
-    if ("interfaces" in d && d.interfaces) clone.interfaces = [...d.interfaces];
-    byKey.set(key(d.kind, d.name.value), clone);
-    result.push(clone);
+  }
+  for (const d of definitions) {
+    if (!isExtension(d)) continue;
+    const k = key(extensionToBaseKind[d.kind]!, d.name.value);
+    const base = merged.get(k);
+    merged.set(
+      k,
+      base
+        ? mergeExtensionInto(base, d)
+        // Orphan extension (no base definition): treat it as the base itself.
+        : {
+          ...d,
+          kind: extensionToBaseKind[d.kind]!,
+        } as ExtendableDefinitionNode,
+    );
   }
 
-  // Second pass: merge each extension's members into its base definition.
+  // Emit the merged definitions in their original positions, dropping the now
+  // folded-in extension nodes.
+  const emitted = new Set<string>();
+  const result: DefinitionNode[] = [];
   for (const d of definitions) {
-    const baseKind = extensionToBaseKind[d.kind];
-    if (!baseKind || !("name" in d) || !d.name) continue;
-    const ext = d as Mutable;
-    let base = byKey.get(key(baseKind, d.name.value));
-    if (!base) {
-      // Extension without a base definition: promote it to a base.
-      base = { ...ext, kind: baseKind };
-      byKey.set(key(baseKind, d.name.value), base);
-      result.push(base);
-      continue;
-    }
-    if (ext.fields) base.fields = [...(base.fields ?? []), ...ext.fields];
-    if (ext.values) base.values = [...(base.values ?? []), ...ext.values];
-    if (ext.types) base.types = [...(base.types ?? []), ...ext.types];
-    if (ext.interfaces) {
-      base.interfaces = [...(base.interfaces ?? []), ...ext.interfaces];
+    if (isExtendable(d)) {
+      const k = key(d.kind, d.name.value);
+      if (!emitted.has(k)) {
+        emitted.add(k);
+        result.push(merged.get(k)!);
+      }
+    } else if (isExtension(d)) {
+      const k = key(extensionToBaseKind[d.kind]!, d.name.value);
+      // Surface an orphan extension's merged result at its first occurrence.
+      if (!baseKeys.has(k) && !emitted.has(k)) {
+        emitted.add(k);
+        result.push(merged.get(k)!);
+      }
+    } else {
+      result.push(d);
     }
   }
 
@@ -697,7 +787,10 @@ export const _proxy = <T>(
 
     const value = (patches.at(-1) ?? []) as Array<unknown>;
     if (value === clear) {
-      return _proxy(definitions, scalars, path, [], { selectionSet, variables });
+      return _proxy(definitions, scalars, path, [], {
+        selectionSet,
+        variables,
+      });
     }
     const previousArray = (prev ?? []) as Array<unknown>;
 

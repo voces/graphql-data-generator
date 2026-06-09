@@ -1792,6 +1792,11 @@ const directiveSchema = parse(`
   type U { id: ID! name: String! }
 `).definitions;
 
+type DirectiveNested = {
+  data: { u: { __typename: "U"; id: string; name?: string } };
+  variables: { hide?: boolean };
+};
+
 Deno.test("directives > constant @skip(if: true) omits the field", () => {
   assertEquals(
     operation<{ data: { a: string; b?: string } }>(
@@ -1824,7 +1829,9 @@ Deno.test("directives > @skip(if: $var) resolves against variables", () => {
     { a: "scalar-String-Query" },
   );
   assertEquals(
-    operation<T>(directiveSchema, scalars, query, { variables: { hide: false } })
+    operation<T>(directiveSchema, scalars, query, {
+      variables: { hide: false },
+    })
       .result.data,
     { a: "scalar-String-Query", b: "scalar-String-Query" },
   );
@@ -1840,7 +1847,9 @@ Deno.test("directives > @include(if: $var) resolves against variables", () => {
     { a: "scalar-String-Query", b: "scalar-String-Query" },
   );
   assertEquals(
-    operation<T>(directiveSchema, scalars, query, { variables: { show: false } })
+    operation<T>(directiveSchema, scalars, query, {
+      variables: { show: false },
+    })
       .result.data,
     { a: "scalar-String-Query" },
   );
@@ -1850,7 +1859,9 @@ Deno.test("directives > @skip on an aliased field", () => {
   // Exercises the lazy proxy path: aliases are resolved on property access,
   // after generation returns, so variables must be captured by the proxy.
   assertEquals(
-    operation<{ data: { x: string; y?: string }; variables: { hide?: boolean } }>(
+    operation<
+      { data: { x: string; y?: string }; variables: { hide?: boolean } }
+    >(
       directiveSchema,
       scalars,
       `query Q($hide: Boolean) { x: a y: b @skip(if: $hide) }`,
@@ -1862,7 +1873,7 @@ Deno.test("directives > @skip on an aliased field", () => {
 
 Deno.test("directives > @skip on a nested field", () => {
   assertEquals(
-    operation<{ data: { u: { id: string; name?: string } } }>(
+    operation<DirectiveNested>(
       directiveSchema,
       scalars,
       `query Q($hide: Boolean) { u { id name @skip(if: $hide) } }`,
@@ -1874,7 +1885,7 @@ Deno.test("directives > @skip on a nested field", () => {
 
 Deno.test("directives > @skip on a fragment spread", () => {
   assertEquals(
-    operation<{ data: { u: { id: string; name?: string } } }>(
+    operation<DirectiveNested>(
       directiveSchema,
       scalars,
       `query Q($hide: Boolean) { u { id ...F @skip(if: $hide) } } fragment F on U { name }`,
@@ -1886,7 +1897,7 @@ Deno.test("directives > @skip on a fragment spread", () => {
 
 Deno.test("directives > @skip on an inline fragment", () => {
   assertEquals(
-    operation<{ data: { u: { id: string; name?: string } } }>(
+    operation<DirectiveNested>(
       directiveSchema,
       scalars,
       `query Q($hide: Boolean) { u { id ... @skip(if: $hide) { name } } }`,
@@ -1898,7 +1909,7 @@ Deno.test("directives > @skip on an inline fragment", () => {
 
 Deno.test("directives > @skip on a field inside a fragment", () => {
   assertEquals(
-    operation<{ data: { u: { id: string; name?: string } } }>(
+    operation<DirectiveNested>(
       directiveSchema,
       scalars,
       `query Q($hide: Boolean) { u { id ...F } } fragment F on U { name @skip(if: $hide) }`,
