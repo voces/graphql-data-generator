@@ -1931,6 +1931,55 @@ Deno.test("fragment spread merges with overlapping field selection", () => {
   );
 });
 
+Deno.test("fragment spread on same type merges instead of forming a union", () => {
+  // Regression: a fragment that spreads another fragment on the same object
+  // type at the top level (alongside its own fields) was generating a
+  // discriminated union (`{ a } | { b }`) instead of merging the selections
+  // into a single object (`{ a; b }`).
+  assertEquals(
+    codegen(
+      `
+      type Foo {
+        a: String!
+        b: String!
+      }
+
+      type Query {
+        foo: Foo
+      }
+      `,
+      [{
+        path: "fragments.gql",
+        content: `
+        fragment Foo1 on Foo {
+          a
+        }
+
+        fragment Foo2 on Foo {
+          ...Foo1
+          b
+        }
+        `,
+      }],
+    ),
+    trimIndent(`
+    type String = string;
+
+    type Foo1 = {
+      a: String;
+      __typename: "Foo";
+    };
+
+    type Foo2 = {
+      a: String;
+      b: String;
+      __typename: "Foo";
+    };
+
+    `),
+  );
+});
+
 Deno.test("inline fragment on union does not leak fields to other members", () => {
   // Regression: selecting `... on Foo { id }` on a union was propagating `id`
   // to every union member, so a sibling `Bar` with `id: MyEnum!` would emit
