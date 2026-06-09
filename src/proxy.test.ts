@@ -1611,3 +1611,310 @@ Deno.test("operations > fragments > duplicate keys from multiple fragments", () 
   );
   assertEquals(userKeys.sort(), ["__typename", "email", "id", "name"].sort());
 });
+
+// ---------------------------------------------------------------------------
+// Additional GraphQL feature coverage
+// ---------------------------------------------------------------------------
+
+Deno.test("interfaces > second-order interface (interface implements interface)", () => {
+  const schema = parse(`
+    interface Node { id: ID! }
+    interface Entity implements Node { id: ID! name: String! }
+    type User implements Entity & Node { id: ID! name: String! }
+    type Query { node: Node! }
+  `).definitions;
+
+  // Resolving the root interface should walk to the concrete object type that
+  // only transitively implements it via a second interface.
+  assertEquals(proxy(schema, scalars, "Node"), {
+    __typename: "User",
+    id: "scalar-ID-User",
+    name: "scalar-String-User",
+  });
+});
+
+Deno.test("interfaces > type implementing multiple interfaces", () => {
+  const schema = parse(`
+    interface A { a: String! }
+    interface B { b: String! }
+    type T implements A & B { a: String! b: String! c: String! }
+    type Query { fromA: A! fromB: B! }
+  `).definitions;
+
+  // A single object implements both interfaces, so resolving from either
+  // interface yields the same concrete type with every field generated.
+  assertEquals(proxy(schema, scalars, "A"), {
+    __typename: "T",
+    a: "scalar-String-T",
+    b: "scalar-String-T",
+    c: "scalar-String-T",
+  });
+  assertEquals(
+    (proxy(schema, scalars, "B") as { __typename: string }).__typename,
+    "T",
+  );
+});
+
+Deno.test("objects > inline fragment without a type condition", () => {
+  const schema = parse(`
+    type Query { u: U! }
+    type U { id: ID! name: String! }
+  `).definitions;
+  const query = `query Q { u { id ... { name } } }`;
+  type T = { data: { u: { __typename: "U"; id: string; name: string } } };
+
+  // An inline fragment with no type condition contributes its fields to the
+  // enclosing object selection.
+  assertEquals(operation<T>(schema, scalars, query).result.data, {
+    u: { __typename: "U", id: "scalar-ID-U", name: "scalar-String-U" },
+  });
+});
+
+Deno.test("unions > __typename-only selection resolves a member", () => {
+  const schema = parse(`
+    union R = A | B
+    type A { a: String! }
+    type B { b: String! }
+    type Query { r: R! }
+  `).definitions;
+  const query = `query Q { r { __typename } }`;
+  type T = { data: { r: { __typename: "A" | "B" } } };
+
+  // With nothing to disambiguate, the first union member is selected and only
+  // __typename is emitted.
+  assertEquals(operation<T>(schema, scalars, query).result.data, {
+    r: { __typename: "A" },
+  });
+});
+
+Deno.test("operations > aliasing the same field with different arguments", () => {
+  const schema = parse(`type Query { f(x: Int): String! }`).definitions;
+  const query = `query Q { a: f(x: 1) b: f(x: 2) }`;
+  type T = { data: { a: string; b: string } };
+
+  assertEquals(operation<T>(schema, scalars, query).result.data, {
+    a: "scalar-String-Query",
+    b: "scalar-String-Query",
+  });
+});
+
+Deno.test("objects > arrays > index greater than nine", () => {
+  // Regression: array indexes above 9 must be parsed numerically rather than
+  // lexically, growing the array to the correct length.
+  const result = proxy<string[]>(
+    definitions,
+    scalars,
+    "Query.nonnullableNonnullableScalars",
+    { 10: "x" },
+  );
+  assertEquals(result.length, 11);
+  assertEquals(result[10], "x");
+  assertEquals(result[0], "scalar-String-Query");
+});
+
+// ---------------------------------------------------------------------------
+// Bug fixes: schema extensions & operation/type name collisions
+// ---------------------------------------------------------------------------
+
+Deno.test("extensions > extend type adds fields", () => {
+  const schema = parse(`
+    type User { id: ID! }
+    extend type User { name: String! }
+  `).definitions;
+  assertEquals(proxy(schema, scalars, "User"), {
+    __typename: "User",
+    id: "scalar-ID-User",
+    name: "scalar-String-User",
+  });
+});
+
+Deno.test("extensions > extend input adds fields", () => {
+  const schema = parse(`
+    input I { a: String! }
+    extend input I { b: String! }
+    type Query { q(i: I): Boolean }
+  `).definitions;
+  assertEquals(proxy(schema, scalars, "I"), {
+    a: "scalar-String-I",
+    b: "scalar-String-I",
+  });
+});
+
+Deno.test("extensions > extend interface", () => {
+  const schema = parse(`
+    interface Node { id: ID! }
+    extend interface Node { createdAt: String! }
+    type User implements Node { id: ID! createdAt: String! }
+    type Query { n: Node! }
+  `).definitions;
+  assertEquals(proxy(schema, scalars, "Node"), {
+    __typename: "User",
+    id: "scalar-ID-User",
+    createdAt: "scalar-String-User",
+  });
+});
+
+Deno.test("extensions > extend enum merges values", () => {
+  const schema = parse(`
+    enum Role { ADMIN }
+    extend enum Role { GUEST }
+    type Query { r: Role! }
+  `).definitions;
+  // Field generation no longer throws on the base + extension pair, and the
+  // first declared value is still used as the default.
+  assertEquals(
+    (proxy(schema, scalars, "Query") as { r: string }).r,
+    "ADMIN",
+  );
+  assertEquals(proxy(schema, scalars, "Role"), "ADMIN");
+});
+
+Deno.test("operations > name colliding with a type resolves the operation", () => {
+  const schema = parse(`
+    type Search { id: ID! }
+    type Query { search: Search! }
+  `).definitions;
+  type T = { data: { search: { __typename: "Search"; id: string } } };
+  // Previously the type definition shadowed the operation, yielding an empty
+  // result and leaking the type's fields onto the mock.
+  assertEquals(
+    operation<T>(schema, scalars, `query Search { search { id } }`).result,
+    { data: { search: { __typename: "Search", id: "scalar-ID-Search" } } },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// @skip / @include directives (resolved against operation variables)
+// ---------------------------------------------------------------------------
+
+const directiveSchema = parse(`
+  type Query { a: String! b: String! u: U! }
+  type U { id: ID! name: String! }
+`).definitions;
+
+type DirectiveNested = {
+  data: { u: { __typename: "U"; id: string; name?: string } };
+  variables: { hide?: boolean };
+};
+
+Deno.test("directives > constant @skip(if: true) omits the field", () => {
+  assertEquals(
+    operation<{ data: { a: string; b?: string } }>(
+      directiveSchema,
+      scalars,
+      `query Q { a b @skip(if: true) }`,
+    ).result.data,
+    { a: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > constant @include(if: false) omits the field", () => {
+  assertEquals(
+    operation<{ data: { a: string; b?: string } }>(
+      directiveSchema,
+      scalars,
+      `query Q { a b @include(if: false) }`,
+    ).result.data,
+    { a: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @skip(if: $var) resolves against variables", () => {
+  const query = `query Q($hide: Boolean) { a b @skip(if: $hide) }`;
+  type T = { data: { a: string; b?: string }; variables: { hide?: boolean } };
+
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, { variables: { hide: true } })
+      .result.data,
+    { a: "scalar-String-Query" },
+  );
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, {
+      variables: { hide: false },
+    })
+      .result.data,
+    { a: "scalar-String-Query", b: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @include(if: $var) resolves against variables", () => {
+  const query = `query Q($show: Boolean) { a b @include(if: $show) }`;
+  type T = { data: { a: string; b?: string }; variables: { show?: boolean } };
+
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, { variables: { show: true } })
+      .result.data,
+    { a: "scalar-String-Query", b: "scalar-String-Query" },
+  );
+  assertEquals(
+    operation<T>(directiveSchema, scalars, query, {
+      variables: { show: false },
+    })
+      .result.data,
+    { a: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @skip on an aliased field", () => {
+  // Exercises the lazy proxy path: aliases are resolved on property access,
+  // after generation returns, so variables must be captured by the proxy.
+  assertEquals(
+    operation<
+      { data: { x: string; y?: string }; variables: { hide?: boolean } }
+    >(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { x: a y: b @skip(if: $hide) }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { x: "scalar-String-Query" },
+  );
+});
+
+Deno.test("directives > @skip on a nested field", () => {
+  assertEquals(
+    operation<DirectiveNested>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id name @skip(if: $hide) } }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});
+
+Deno.test("directives > @skip on a fragment spread", () => {
+  assertEquals(
+    operation<DirectiveNested>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id ...F @skip(if: $hide) } } fragment F on U { name }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});
+
+Deno.test("directives > @skip on an inline fragment", () => {
+  assertEquals(
+    operation<DirectiveNested>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id ... @skip(if: $hide) { name } } }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});
+
+Deno.test("directives > @skip on a field inside a fragment", () => {
+  assertEquals(
+    operation<DirectiveNested>(
+      directiveSchema,
+      scalars,
+      `query Q($hide: Boolean) { u { id ...F } } fragment F on U { name @skip(if: $hide) }`,
+      { variables: { hide: true } },
+    ).result.data,
+    { u: { __typename: "U", id: "scalar-ID-U" } },
+  );
+});

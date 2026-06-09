@@ -1,8 +1,10 @@
 import type {
   ConstValueNode,
   DefinitionNode,
+  DirectiveNode,
   DocumentNode,
   EnumTypeDefinitionNode,
+  EnumTypeExtensionNode,
   FieldNode,
   FragmentDefinitionNode,
   GraphQLError,
@@ -17,6 +19,7 @@ import type {
   SelectionSetNode,
   TypeNode,
   UnionTypeDefinitionNode,
+  UnionTypeExtensionNode,
 } from "npm:graphql";
 import { Kind, parse } from "npm:graphql";
 import type {
@@ -59,6 +62,159 @@ export const withGetDefaultPatch = <T>(
 
 const builtInScalars = ["Int", "Float", "String", "Boolean", "ID"];
 
+/** Type definitions that can be targeted by an `extend` definition. */
+type ExtendableDefinitionNode =
+  | ObjectTypeDefinitionNode
+  | InterfaceTypeDefinitionNode
+  | InputObjectTypeDefinitionNode
+  | EnumTypeDefinitionNode
+  | UnionTypeDefinitionNode;
+
+/** `extend` definitions, mirroring `ExtendableDefinitionNode`. */
+type ExtensionDefinitionNode =
+  | ObjectTypeExtensionNode
+  | InterfaceTypeExtensionNode
+  | InputObjectTypeExtensionNode
+  | EnumTypeExtensionNode
+  | UnionTypeExtensionNode;
+
+const extensionToBaseKind: Partial<Record<Kind, Kind>> = {
+  [Kind.OBJECT_TYPE_EXTENSION]: Kind.OBJECT_TYPE_DEFINITION,
+  [Kind.INTERFACE_TYPE_EXTENSION]: Kind.INTERFACE_TYPE_DEFINITION,
+  [Kind.INPUT_OBJECT_TYPE_EXTENSION]: Kind.INPUT_OBJECT_TYPE_DEFINITION,
+  [Kind.ENUM_TYPE_EXTENSION]: Kind.ENUM_TYPE_DEFINITION,
+  [Kind.UNION_TYPE_EXTENSION]: Kind.UNION_TYPE_DEFINITION,
+};
+
+const extendableKinds: ReadonlySet<Kind> = new Set([
+  Kind.OBJECT_TYPE_DEFINITION,
+  Kind.INTERFACE_TYPE_DEFINITION,
+  Kind.INPUT_OBJECT_TYPE_DEFINITION,
+  Kind.ENUM_TYPE_DEFINITION,
+  Kind.UNION_TYPE_DEFINITION,
+]);
+
+const isExtension = (d: DefinitionNode): d is ExtensionDefinitionNode =>
+  d.kind in extensionToBaseKind;
+
+const isExtendable = (d: DefinitionNode): d is ExtendableDefinitionNode =>
+  extendableKinds.has(d.kind);
+
+/**
+ * Returns a copy of `base` with `extension`'s members appended. The cast on
+ * `extension` is sound because callers only pair an extension with the base of
+ * its corresponding kind (see `extensionToBaseKind`).
+ */
+const mergeExtensionInto = (
+  base: ExtendableDefinitionNode,
+  extension: ExtensionDefinitionNode,
+): ExtendableDefinitionNode => {
+  switch (base.kind) {
+    case Kind.OBJECT_TYPE_DEFINITION: {
+      const ext = extension as ObjectTypeExtensionNode;
+      return {
+        ...base,
+        interfaces: [...(base.interfaces ?? []), ...(ext.interfaces ?? [])],
+        fields: [...(base.fields ?? []), ...(ext.fields ?? [])],
+      };
+    }
+    case Kind.INTERFACE_TYPE_DEFINITION: {
+      const ext = extension as InterfaceTypeExtensionNode;
+      return {
+        ...base,
+        interfaces: [...(base.interfaces ?? []), ...(ext.interfaces ?? [])],
+        fields: [...(base.fields ?? []), ...(ext.fields ?? [])],
+      };
+    }
+    case Kind.INPUT_OBJECT_TYPE_DEFINITION: {
+      const ext = extension as InputObjectTypeExtensionNode;
+      return {
+        ...base,
+        fields: [...(base.fields ?? []), ...(ext.fields ?? [])],
+      };
+    }
+    case Kind.ENUM_TYPE_DEFINITION: {
+      const ext = extension as EnumTypeExtensionNode;
+      return {
+        ...base,
+        values: [...(base.values ?? []), ...(ext.values ?? [])],
+      };
+    }
+    case Kind.UNION_TYPE_DEFINITION: {
+      const ext = extension as UnionTypeExtensionNode;
+      return {
+        ...base,
+        types: [...(base.types ?? []), ...(ext.types ?? [])],
+      };
+    }
+  }
+};
+
+/**
+ * Folds `extend type`/`input`/`interface`/`enum`/`union` definitions into their
+ * base definitions so downstream resolution sees a single, complete definition.
+ * Returns the input untouched (no allocation) when there are no extensions.
+ */
+export const mergeExtensions = (
+  definitions: readonly DefinitionNode[],
+): readonly DefinitionNode[] => {
+  if (!definitions.some(isExtension)) return definitions;
+
+  const key = (kind: Kind, name: string) => `${kind}:${name}`;
+
+  // Collect base definitions, then fold every extension into its base. An
+  // extension may appear before or after the base it extends.
+  const baseKeys = new Set<string>();
+  const merged = new Map<string, ExtendableDefinitionNode>();
+  for (const d of definitions) {
+    if (isExtendable(d)) {
+      const k = key(d.kind, d.name.value);
+      baseKeys.add(k);
+      merged.set(k, d);
+    }
+  }
+  for (const d of definitions) {
+    if (!isExtension(d)) continue;
+    const k = key(extensionToBaseKind[d.kind]!, d.name.value);
+    const base = merged.get(k);
+    merged.set(
+      k,
+      base
+        ? mergeExtensionInto(base, d)
+        // Orphan extension (no base definition): treat it as the base itself.
+        : {
+          ...d,
+          kind: extensionToBaseKind[d.kind]!,
+        } as ExtendableDefinitionNode,
+    );
+  }
+
+  // Emit the merged definitions in their original positions, dropping the now
+  // folded-in extension nodes.
+  const emitted = new Set<string>();
+  const result: DefinitionNode[] = [];
+  for (const d of definitions) {
+    if (isExtendable(d)) {
+      const k = key(d.kind, d.name.value);
+      if (!emitted.has(k)) {
+        emitted.add(k);
+        result.push(merged.get(k)!);
+      }
+    } else if (isExtension(d)) {
+      const k = key(extensionToBaseKind[d.kind]!, d.name.value);
+      // Surface an orphan extension's merged result at its first occurrence.
+      if (!baseKeys.has(k) && !emitted.has(k)) {
+        emitted.add(k);
+        result.push(merged.get(k)!);
+      }
+    } else {
+      result.push(d);
+    }
+  }
+
+  return result;
+};
+
 const resolveType = (
   definitions: readonly DefinitionNode[],
   path: string,
@@ -76,7 +232,13 @@ const resolveType = (
     }
     const name = parts[i];
     if (!definition) {
+      // Prefer an operation definition for the root segment so an operation
+      // whose name collides with a type still resolves to the operation. Type
+      // references (later segments) never use the operation name as a root.
       definition = definitions.find((d): d is NamedDefinitionNode =>
+        d.kind === Kind.OPERATION_DEFINITION && "name" in d &&
+        d.name?.value === name
+      ) ?? definitions.find((d): d is NamedDefinitionNode =>
         "name" in d && d.name?.value === name
       );
       if (!definition && builtInScalars.includes(name)) {
@@ -155,8 +317,11 @@ const resolveType = (
       let t = type;
       while (t.kind !== Kind.NAMED_TYPE) t = t.type;
       const namedType = t;
+      // A field/argument type reference is never an operation, so ignore
+      // operation definitions that happen to share the type's name.
       definition = definitions.find((d): d is NamedDefinitionNode =>
-        "name" in d ? d.name?.value === namedType.name.value : false
+        d.kind !== Kind.OPERATION_DEFINITION && "name" in d &&
+        d.name?.value === namedType.name.value
       );
       if (!definition && builtInScalars.includes(namedType.name.value)) {
         definition = {
@@ -281,6 +446,7 @@ const resolveValue = <T>(
     prop: string;
     input: boolean;
     selectionSet?: SelectionSetNode;
+    variables?: Record<string, unknown>;
   },
 ) => {
   if (type.kind !== Kind.NON_NULL_TYPE) return ctx.input ? undefined : null;
@@ -288,6 +454,7 @@ const resolveValue = <T>(
 
   type = type.type;
   const fieldTypeDefinitions = definitions.filter((d) =>
+    d.kind !== Kind.OPERATION_DEFINITION &&
     "name" in d &&
     d.name?.value === type.name.value
   );
@@ -324,7 +491,11 @@ const resolveValue = <T>(
       scalars,
       ctx.path ? `${ctx.path}.${ctx.prop}` : fieldTypeDefinitions[0].name.value,
       [],
-      { selectionSet: ctx.selectionSet, nonNull: true },
+      {
+        selectionSet: ctx.selectionSet,
+        variables: ctx.variables,
+        nonNull: true,
+      },
     );
   }
 
@@ -333,13 +504,43 @@ const resolveValue = <T>(
   );
 };
 
+/**
+ * Evaluates `@skip`/`@include` directives on a selection. `if` arguments may be
+ * constant booleans or operation variables, which are resolved against the
+ * provided (already materialized) operation variables.
+ */
+const isExcludedByDirectives = (
+  directives: readonly DirectiveNode[] | undefined,
+  variables: Record<string, unknown> | undefined,
+): boolean => {
+  if (!directives?.length) return false;
+  const resolveIf = (directive: DirectiveNode): boolean => {
+    const arg = directive.arguments?.find((a) => a.name.value === "if");
+    if (!arg) return false;
+    if (arg.value.kind === Kind.BOOLEAN) return arg.value.value;
+    if (arg.value.kind === Kind.VARIABLE) {
+      return Boolean(variables?.[arg.value.name.value]);
+    }
+    return false;
+  };
+  for (const directive of directives) {
+    if (directive.name.value === "skip" && resolveIf(directive)) return true;
+    if (directive.name.value === "include" && !resolveIf(directive)) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const getSelectionField = (
   definitions: readonly DefinitionNode[],
   selectionSet: SelectionSetNode,
   selection: string,
   typename?: string,
+  variables?: Record<string, unknown>,
 ): FieldNode | undefined => {
   for (const s of selectionSet.selections) {
+    if (isExcludedByDirectives(s.directives, variables)) continue;
     switch (s.kind) {
       case Kind.FIELD:
         if ((s.alias?.value ?? s.name.value) === selection) return s;
@@ -352,12 +553,15 @@ const getSelectionField = (
         if (!definition) {
           throw new Error(`Could not find fragment ${s.name.value}`);
         }
-        return getSelectionField(
+        const value = getSelectionField(
           definitions,
           definition.selectionSet,
           selection,
           typename,
+          variables,
         );
+        if (value) return value;
+        break;
       }
       case Kind.INLINE_FRAGMENT: {
         if (
@@ -369,6 +573,7 @@ const getSelectionField = (
             s.selectionSet,
             selection,
             typename,
+            variables,
           );
           if (value) return value;
         }
@@ -382,8 +587,10 @@ const getSelectionSetSelection = (
   selectionSet: SelectionSetNode,
   selection: string,
   typename?: string,
+  variables?: Record<string, unknown>,
 ): SelectionSetNode | undefined => {
   for (const s of selectionSet.selections) {
+    if (isExcludedByDirectives(s.directives, variables)) continue;
     switch (s.kind) {
       case Kind.FIELD:
         if ((s.alias?.value ?? s.name.value) === selection) {
@@ -398,12 +605,15 @@ const getSelectionSetSelection = (
         if (!definition) {
           throw new Error(`Could not find fragment ${s.name.value}`);
         }
-        return getSelectionSetSelection(
+        const value = getSelectionSetSelection(
           definitions,
           definition.selectionSet,
           selection,
           typename,
+          variables,
         );
+        if (value) return value;
+        break;
       }
       case Kind.INLINE_FRAGMENT: {
         if (
@@ -415,6 +625,7 @@ const getSelectionSetSelection = (
             s.selectionSet,
             selection,
             typename,
+            variables,
           );
           if (value) return value;
         }
@@ -427,9 +638,11 @@ const selectionSetToKeys = (
   definitions: readonly DefinitionNode[],
   selectionSet: SelectionSetNode,
   typename: string,
+  variables?: Record<string, unknown>,
 ) => {
   const keys = new Set<string>();
   for (const s of selectionSet.selections) {
+    if (isExcludedByDirectives(s.directives, variables)) continue;
     switch (s.kind) {
       case Kind.FIELD:
         keys.add(s.alias?.value ?? s.name.value);
@@ -447,6 +660,7 @@ const selectionSetToKeys = (
             definitions,
             definition.selectionSet,
             typename,
+            variables,
           )
         ) keys.add(key);
         break;
@@ -461,6 +675,7 @@ const selectionSetToKeys = (
               definitions,
               s.selectionSet,
               typename,
+              variables,
             )
           ) keys.add(key);
         }
@@ -511,12 +726,15 @@ export const _proxy = <T>(
     prev,
     resolvedType = resolveType(definitions, path),
     selectionSet,
+    variables,
     nonNull,
   }: {
     prev?: T;
     /** Used to handle lists */
     resolvedType?: ReturnType<typeof resolveType>;
     selectionSet?: SelectionSetNode;
+    /** Resolved operation variables, used to evaluate `@skip`/`@include`. */
+    variables?: Record<string, unknown>;
     nonNull?: boolean;
   } = {},
 ): T => {
@@ -539,6 +757,7 @@ export const _proxy = <T>(
     if (patches.length) {
       prev = _proxy(definitions, scalars, path, patches.slice(0, -1), {
         selectionSet,
+        variables,
       });
     }
   }
@@ -548,7 +767,7 @@ export const _proxy = <T>(
     ? prev ? rawPatch(prev) : undefined
     : rawPatch;
   if (patch === clear) {
-    return _proxy(definitions, scalars, path, [], { selectionSet });
+    return _proxy(definitions, scalars, path, [], { selectionSet, variables });
   }
 
   if (type.kind !== Kind.NON_NULL_TYPE) {
@@ -568,7 +787,10 @@ export const _proxy = <T>(
 
     const value = (patches.at(-1) ?? []) as Array<unknown>;
     if (value === clear) {
-      return _proxy(definitions, scalars, path, [], { selectionSet });
+      return _proxy(definitions, scalars, path, [], {
+        selectionSet,
+        variables,
+      });
     }
     const previousArray = (prev ?? []) as Array<unknown>;
 
@@ -608,6 +830,7 @@ export const _proxy = <T>(
           prev: previousArray[i],
           resolvedType: { ...resolvedType, type: type.type },
           selectionSet,
+          variables,
         },
       );
     }
@@ -632,6 +855,8 @@ export const _proxy = <T>(
             definitions,
             selectionSet,
             prop,
+            undefined,
+            variables,
           )
           : undefined;
         const unaliased = selectionField ? selectionField.name.value : prop;
@@ -652,7 +877,7 @@ export const _proxy = <T>(
               scalars,
               `${path}.${unaliased}`,
               [],
-              { selectionSet },
+              { selectionSet, variables },
             );
           }
 
@@ -674,8 +899,11 @@ export const _proxy = <T>(
                       definitions,
                       selectionSet,
                       unaliased,
+                      undefined,
+                      variables,
                     )
                     : undefined,
+                  variables,
                 },
               );
             }
@@ -696,8 +924,11 @@ export const _proxy = <T>(
                     definitions,
                     selectionSet,
                     unaliased,
+                    undefined,
+                    variables,
                   )
                   : undefined,
+                variables,
                 nonNull: true,
               },
             );
@@ -726,8 +957,15 @@ export const _proxy = <T>(
             path,
             prop: unaliased,
             selectionSet: selectionSet
-              ? getSelectionSetSelection(definitions, selectionSet, prop)
+              ? getSelectionSetSelection(
+                definitions,
+                selectionSet,
+                prop,
+                undefined,
+                variables,
+              )
               : undefined,
+            variables,
             input: definition.kind === Kind.INPUT_OBJECT_TYPE_DEFINITION,
           },
         ) as T[keyof T];
@@ -738,6 +976,7 @@ export const _proxy = <T>(
           definitions,
           selectionSet,
           definition.name.value,
+          variables,
         )
         : definition.fields?.map((f) => f.name.value) ?? [];
       if (
@@ -779,6 +1018,7 @@ export const _proxy = <T>(
       return _proxy(definitions, scalars, concreteType.name.value, patches, {
         prev,
         selectionSet,
+        variables,
         nonNull: true,
       });
     }
@@ -908,6 +1148,10 @@ export const _proxy = <T>(
       // Allow explicitly setting data to null (e.g., for error responses)
       if (dataPatch !== null) {
         for (const selection of definition.selectionSet.selections ?? []) {
+          // `@skip`/`@include` are resolved against the operation's variables.
+          if (isExcludedByDirectives(selection.directives, mock.variables)) {
+            continue;
+          }
           switch (selection.kind) {
             case Kind.FIELD: {
               const prop = selection.alias?.value ?? selection.name.value;
@@ -926,7 +1170,10 @@ export const _proxy = <T>(
                   scalars,
                   `${operationKey}.${selection.name.value}`,
                   [],
-                  { selectionSet: selection.selectionSet },
+                  {
+                    selectionSet: selection.selectionSet,
+                    variables: mock.variables,
+                  },
                 );
                 continue;
               }
@@ -939,6 +1186,7 @@ export const _proxy = <T>(
                 {
                   prev: mockPrev?.data?.[prop],
                   selectionSet: selection.selectionSet,
+                  variables: mock.variables,
                 },
               );
 
@@ -1006,6 +1254,7 @@ export const _proxy = <T>(
         {
           prev,
           selectionSet: definition.selectionSet,
+          variables,
           nonNull: true,
         },
       );
@@ -1020,7 +1269,7 @@ export const proxy = <T>(
   scalars: Record<string, unknown | ((typename: string) => unknown)>,
   type: string,
   ...patches: (Patch<T> | ((prev: T) => Patch<T>))[]
-): T => _proxy(definitions, scalars, type, patches);
+): T => _proxy(mergeExtensions(definitions), scalars, type, patches);
 
 const constToValue = (value: ConstValueNode): unknown => {
   switch (value.kind) {
@@ -1072,7 +1321,7 @@ export const operation = <
   if (!operation.name?.value) throw new Error("Expected operation to be named");
 
   const { variables, data, error, errors, ...extra } = _proxy<O>(
-    [...definitions, ...document.definitions],
+    mergeExtensions([...definitions, ...document.definitions]),
     scalars,
     operation.name.value,
     patches as Patch<O>[], // Ignore error/errors, they're not patches

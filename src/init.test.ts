@@ -979,3 +979,41 @@ Deno.test("custom loadDocument > works with DocumentNode return", () => {
   assertEquals(getUsersLoaderCalled, true);
   assertEquals(result.request.query.kind, Kind.DOCUMENT);
 });
+
+Deno.test("operations > name conflicting with a type is prefixed", () => {
+  // When an operation shares its name with a type/input, the object builder
+  // keeps the bare name and the operation builder is prefixed with its kind.
+  const conflictSchema = `
+    type Search { id: ID! }
+    type Query { search: Search! }
+  `;
+  const operations: Record<string, string> = {
+    Search: `query Search { search { id } }`,
+  };
+  const conflictBuild = init<
+    { Search: { data: { search: { __typename: "Search"; id: string } } } },
+    Record<string, never>,
+    Record<string, never>,
+    { Search: { __typename: "Search"; id: string } },
+    Record<string, never>
+  >(
+    conflictSchema,
+    { Search: "Search" },
+    {},
+    {},
+    { Search: ["id"] },
+    [],
+    scalars,
+    { loadDocument: (key) => operations[key] },
+  )(() => ({}));
+
+  // Object builder keeps the bare type name; the operation builder is renamed
+  // to the kind-prefixed `querySearch` at both the runtime and type levels.
+  assertEquals(conflictBuild.Search().__typename, "Search");
+
+  const op = conflictBuild.querySearch();
+  assertEquals(op.request.query.kind, Kind.DOCUMENT);
+  assertEquals(op.result.data, {
+    search: { __typename: "Search", id: "scalar-ID-Search" },
+  });
+});
